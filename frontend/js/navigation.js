@@ -265,7 +265,7 @@ window.addEventListener('resize', () => {
   if (w === lastViewWidth) return
   lastViewWidth = w
   clearTimeout(resizeTimer)
-  resizeTimer = setTimeout(() => { if (!$('#reader').hidden && view) applyViewStyles() }, 200)
+  resizeTimer = setTimeout(() => { if (!$('#reader').hidden && view) applyViewStyles(view, { onlyIfChanged: true }) }, 200)
 })
 
 export function openPanel(id) {

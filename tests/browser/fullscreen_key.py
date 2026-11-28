@@ -72,7 +72,12 @@ async def main():
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
         await page.goto(url + '/?open=1')
-        await page.wait_for_function("async () => (await import('/js/core/state.js')).view?.lastLocation?.cfi")
+        # wait_for_function с async-функцией не ждёт (промис всегда «истина») — опрашиваем сами.
+        for _ in range(100):
+            if await page.evaluate("async () => !!(await import('/js/core/state.js')).view?.lastLocation?.cfi"): break
+            await page.wait_for_timeout(100)
+        else:
+            raise AssertionError('книга не открылась')
         await page.wait_for_timeout(500)
         fs = "() => !!document.fullscreenElement"
 
