@@ -670,9 +670,21 @@ function bookCSS() {
 }
 // opts.work/opts.host — для второй книги разделённого экрана (serg/tasks#3240):
 // у неё своя книга и своя область, а не открытые в читалке.
+// Что applyViewStyles уже выставил документу главы: bookCSS() по doc.
+const appliedCSS = new WeakMap()
+
+// opts.onlyIfChanged — вызов после изменения размера окна (полный экран, поворот).
+// setAttribute у foliate-paginator зовёт render() даже при ТОМ ЖЕ значении, а
+// render() — полная переверстка главы. Paginator сам переверстал главу по своему
+// ResizeObserver; повторные 'flow'/'max-inline-size' с прежними значениями давали
+// ещё две переверстки подряд, и на длинной главе после нажатия F текст появлялся
+// через 3–5 с (Серж 28.11.2026). Здесь ставим только то, что реально изменилось.
 export function applyViewStyles(target = view, opts = {}) {
   if (!target || !target.renderer) return
   const r = target.renderer
+  const setAttr = opts.onlyIfChanged
+    ? (name, value) => { if (r.getAttribute(name) !== value) r.setAttribute(name, value) }
+    : (name, value) => r.setAttribute(name, value)
   const work = opts.work || currentWork
   const hostEl = opts.host || $('#view-host')
   if (r.setPDFOptions && target.book?.setPDFOptions) {
@@ -686,8 +698,8 @@ export function applyViewStyles(target = view, opts = {}) {
     // (вьюпорт ~360) это давало колонку 600px → горизонтальный overflow и дёрганая
     // прокрутка. На десктопе clientWidth заведомо >600, поведение не меняется.
     const w = Math.max(280, (hostEl?.clientWidth || 600))
-    r.setAttribute('max-column-count', '1')
-    r.setAttribute('max-inline-size', String(w))
+    setAttr('max-column-count', '1')
+    setAttr('max-inline-size', String(w))
   } else {
     // Страницы: 1 или 2 колонки по выбору; ширина колонки — от уровня полей,
     // НО не шире самой области чтения. MARGIN_INLINE (760/690/620/480) — десктопные
@@ -699,19 +711,24 @@ export function applyViewStyles(target = view, opts = {}) {
     const cols = Math.max(1, Number(prefs.columns || 1))
     const host = Math.max(280, (hostEl?.clientWidth || 600))
     const wanted = MARGIN_INLINE[prefs.marginLevel]
-    r.setAttribute('max-column-count', String(cols))
-    r.setAttribute('max-inline-size', String(Math.min(wanted, Math.floor(host / cols))))
+    setAttr('max-column-count', String(cols))
+    setAttr('max-inline-size', String(Math.min(wanted, Math.floor(host / cols))))
   }
   const _sidePad = MARGIN_SIDE_PCT[prefs.marginLevel] ?? MARGIN_SIDE_PCT[2]
   // «Лента»: боковые поля даёт паддинг body -> gap 0 (иначе удваивается).
   // «Страницы»: gap = боковые поля.
-  r.setAttribute('gap', (prefs.flow === 'scrolled' ? 0 : _sidePad) + '%')
+  setAttr('gap', (prefs.flow === 'scrolled' ? 0 : _sidePad) + '%')
   // Вертикальные поля страницы (foliate --_margin, дефолт 48px) — компактные, в ритме уровня полей.
-  r.setAttribute('margin', String(MARGIN_GAP[prefs.marginLevel] ?? MARGIN_GAP[2]))
-  r.setAttribute('flow', prefs.flow)
+  setAttr('margin', String(MARGIN_GAP[prefs.marginLevel] ?? MARGIN_GAP[2]))
+  setAttr('flow', prefs.flow)
   // В «Ленте» зоны тапа выключены: касание у края должно прокручивать ленту.
   if (!opts.host) $('#view-host').dataset.flow = prefs.flow
-  r.setStyles?.(bookCSS())
+  const css = bookCSS()
+  const doc = r.getContents?.()[0]?.doc
+  // Тот же текст стилей заново — пересчёт стилей всей главы впустую.
+  if (opts.onlyIfChanged && doc && appliedCSS.get(doc) === css) return
+  r.setStyles?.(css)
+  if (doc) appliedCSS.set(doc, css)
 }
 
 // Открыть книгу сразу на выбранной главе (оглавление на странице книги,
