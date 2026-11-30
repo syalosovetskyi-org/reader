@@ -619,6 +619,20 @@ function onRelocate(e) {
 function resolvedColor(varName) {
   return getComputedStyle(document.documentElement).getPropertyValue(varName).trim()
 }
+// «Картинки в тёмной теме»: «Как в теме» слегка гасит яркость, «Приглушить» —
+// заметно, «Оригинал» не трогает. Раньше первые два давали один и тот же фильтр.
+const IMAGE_FILTER = {
+  theme: 'brightness(.8) contrast(1.1)',
+  dim: 'brightness(.55) contrast(1.05)',
+  original: 'none',
+}
+// Светлые подложки из вёрстки книги (врезки, «Disclaimer», ячейки таблиц): текст
+// мы красим в цвет темы, а фон оставался светлым — серое по серому. В тёмной теме
+// снимаем фон с вёрстки; рамки остаются, картинки не трогаем. «Оригинал» — как в книге.
+const darkBoxes = `
+    body *:not(img):not(svg):not(svg *):not(video):not(canvas):not(mark):not(.tts-reading):not(pre):not(code):not(kbd):not(samp):not(.highlight) {
+      background-color: transparent !important; background-image: none !important;
+    }`
 function bookCSS() {
   const fg = resolvedColor('--fg'), bg = resolvedColor('--bg'), accent = resolvedColor('--accent')
   const codeBg = resolvedColor('--bg-soft')
@@ -662,7 +676,8 @@ function bookCSS() {
     a:link, a:visited { color: ${accent}; }
     html, body { text-align: left !important; }
     p, li, blockquote, dd { line-height: 1.55; text-align: left !important; }
-    img, svg image { filter: ${isDark && prefs.imageMode !== 'original' ? 'brightness(.8) contrast(1.1)' : 'none'}; }
+    img, svg image { filter: ${IMAGE_FILTER[isDark ? prefs.imageMode : 'original'] || IMAGE_FILTER.theme}; }
+    ${isDark && prefs.imageMode !== 'original' ? darkBoxes : ''}
     img { max-width: 100%; height: auto; }
     .tts-reading { background: ${accent}28 !important; outline: 2px solid ${accent}88; outline-offset: 3px; border-radius: 3px; }
     ::highlight(tts-word) { background-color: ${accent}; color: #fff; border-radius: 2px; }
