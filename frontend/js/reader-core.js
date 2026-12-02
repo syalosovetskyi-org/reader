@@ -668,6 +668,11 @@ function bookCSS() {
     html, body { color-scheme: ${colorScheme}; background: ${bg} !important; color: ${fg} !important; }
     html { font-size: ${Math.round(prefs.fontScale * 100)}%; }
     body { font-family: ${fam}; }
+    /* Обложки O'Reilly и др.: body{position:absolute;width:100%;display:table}.
+       В страницах html растягивается на все колонки, «100%» — это уже вся
+       ширина главы, и картинка центруется на сотой странице: первая пустая
+       (Software Architecture: The Hard Parts, 02.12). Body — в обычный поток. */
+    body { position: static !important; }
     ${scrolledBody}
     /* Книги часто задают свой color на абзацах/спанах — он перебивает тему
        и в тёмных темах даёт нечитаемый серый. Форсируем наследование от body. */
