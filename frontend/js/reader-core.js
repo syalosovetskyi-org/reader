@@ -32,6 +32,9 @@ import { chapterDate } from './core/chapterdate.js'
 import { showResume, hideResume, stopResume, resumePosition, resumeBasePosition, layoutSettled,
          scheduleResume, resumeKey, resumeBaseSavedAt } from './core/resume-cache.js'
 
+// Сколько ждать EPUB-версию PDF при открытии, прежде чем показать оригинал.
+const EPUB_WAIT_MS = 12000
+
 // ===================== ЧИТАЛКА =====================
 let saveTimer = null
 let openGeneration = 0
@@ -358,8 +361,12 @@ async function openReaderImpl(work, opts = {}) {
   let refreshed = null, fileCommitted = false
   let epubReady = false
   if (!resp && !opts.original && convertible(work) && (opts.fmt === 'epub' || pdfAsEpub())) {
+    // Ждём недолго: на загруженном VPS (очередь из одного воркера) конвертация
+    // идёт минутами, а человек смотрит на пустой экран. Не успела — открываем
+    // PDF, EPUB дособерётся на сервере и откроется при следующем входе (Серж 02.12).
     const t = toast('Перевожу в EPUB — будет перетекающий текст…', 'info', 60000)
-    const st = await ensureEpub(work.id).catch(() => null)
+    const st = await ensureEpub(work.id, { timeoutMs: EPUB_WAIT_MS })
+      .catch(e => { logErr('ensure epub', e); return null })
     t?.close?.()
     epubReady = !!st?.ready
     if (!st?.ready) {
