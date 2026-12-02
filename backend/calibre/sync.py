@@ -446,7 +446,13 @@ def ensure_cached(work_id: int) -> Path | None:
         # Range-куску PDF новый ETag — pdf-range решал, что файл подменили,
         # и книга не открывалась («PDF изменился на сервере», 02.12).
         st = dest.stat()
-        os.utime(dest, ns=(time.time_ns(), st.st_mtime_ns))
+        try:
+            os.utime(dest, ns=(time.time_ns(), st.st_mtime_ns))
+        except OSError as e:
+            # Явное время ставит только владелец файла (чужой файл в кэше, напр.
+            # залитый root): отметка LRU — не повод не отдать книгу. Вытеснение
+            # тогда смотрит на mtime этого файла.
+            log.warning("Не удалось отметить чтение %s в кэше Calibre: %s", dest.name, e)
         return dest
     try:
         path, sha = client.download_book(calibre_id, fmt, dest)

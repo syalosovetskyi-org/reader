@@ -147,3 +147,31 @@ def test_cache_hit_keeps_mtime_so_etag_is_stable(tmp_path, monkeypatch):
     assert st.st_mtime_ns == before, "mtime изменился — ETag каждого запроса будет новым"
     assert st.st_atime > OLD[0], "отметка «читали недавно» не поставлена"
     assert sync._last_used(pdf) == st.st_atime
+
+
+def test_cache_hit_served_even_if_atime_cannot_be_set(tmp_path, monkeypatch, caplog):
+    """Чужой файл в кэше (utime с явным временем — EPERM) всё равно отдаётся.
+
+    02.12 файлы кэша, принадлежавшие root, давали 500 на каждое открытие.
+    """
+    from backend.app.db.session import engine
+    from backend.calibre import client, sync
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    pdf = cache / "5502.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    _add_book(engine, 5502, read=True)
+    monkeypatch.setattr(sync, "CALIBRE_CACHE_DIR", cache)
+    monkeypatch.setattr(client, "http_mode", lambda: True)
+
+    def deny(*a, **k):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(sync.os, "utime", deny)
+    with Session(engine) as s:
+        from sqlmodel import select
+        wid = s.exec(select(Work.id).where(Work.calibre_id == 5502).order_by(Work.id.desc())).first()
+
+    with caplog.at_level("WARNING"):
+        assert sync.ensure_cached(wid) == pdf
+    assert "Не удалось отметить чтение" in caplog.text
