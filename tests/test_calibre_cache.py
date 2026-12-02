@@ -175,3 +175,41 @@ def test_cache_hit_served_even_if_atime_cannot_be_set(tmp_path, monkeypatch, cap
     with caplog.at_level("WARNING"):
         assert sync.ensure_cached(wid) == pdf
     assert "Не удалось отметить чтение" in caplog.text
+
+
+def test_parallel_first_open_downloads_once(tmp_path, monkeypatch):
+    """HEAD и GET первой открываемой книги одновременно: файл качается один раз,
+    оба получают путь (раньше второй падал на rename .part → 502)."""
+    import threading
+    import time as _t
+
+    from backend.app.db.session import engine
+    from backend.calibre import client, sync
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _add_book(engine, 5503, read=True)
+    monkeypatch.setattr(sync, "CALIBRE_CACHE_DIR", cache)
+    monkeypatch.setattr(client, "http_mode", lambda: True)
+    calls = []
+
+    def slow_download(cid, fmt, dest):
+        calls.append(cid)
+        _t.sleep(0.3)
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(b"%PDF-1.4 x")
+        tmp.replace(dest)
+        return dest, "sha"
+    monkeypatch.setattr(client, "download_book", slow_download)
+    with Session(engine) as s:
+        from sqlmodel import select
+        wid = s.exec(select(Work.id).where(Work.calibre_id == 5503).order_by(Work.id.desc())).first()
+
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(sync.ensure_cached(wid))) for _ in range(3)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert calls == [5503], calls
+    assert out == [cache / "5503.pdf"] * 3, out

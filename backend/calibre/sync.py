@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -414,6 +415,15 @@ def _evict_cache() -> None:
             break
 
 
+_download_locks: dict[int, threading.Lock] = {}
+_download_locks_guard = threading.Lock()
+
+
+def _download_lock(calibre_id: int) -> threading.Lock:
+    with _download_locks_guard:
+        return _download_locks.setdefault(calibre_id, threading.Lock())
+
+
 def ensure_cached(work_id: int) -> Path | None:
     """Гарантировать локальный файл calibre-книги в кэше (скачать при отсутствии).
     Возвращает путь или None. Кэш вытесняемый — книга остаётся в Calibre.
@@ -454,11 +464,17 @@ def ensure_cached(work_id: int) -> Path | None:
             # тогда смотрит на mtime этого файла.
             log.warning("Не удалось отметить чтение %s в кэше Calibre: %s", dest.name, e)
         return dest
-    try:
-        path, sha = client.download_book(calibre_id, fmt, dest)
-    except Exception as e:  # noqa: BLE001
-        log.warning("Не удалось скачать calibre#%s: %s", calibre_id, e)
-        return None
+    # Один файл качает один поток. HEAD и GET (и вкладки) открываемой книги
+    # приходят одновременно, оба писали в один <id>.<fmt>.part, и проигравший
+    # падал на rename → 502 при первом открытии (02.12). Второй ждёт первого.
+    with _download_lock(calibre_id):
+        if dest.exists() and dest.stat().st_size > 0:
+            return dest
+        try:
+            path, sha = client.download_book(calibre_id, fmt, dest)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Не удалось скачать calibre#%s: %s", calibre_id, e)
+            return None
     if not have_sha:
         with Session(engine) as s:
             w = s.get(Work, work_id)
