@@ -116,3 +116,34 @@ def test_orphan_file_goes_first(tmp_path, monkeypatch):
 
     assert not orphan.exists(), "сирота должна уходить первой"
     assert reading.exists(), "книгу в работе выбросили раньше сироты"
+
+
+def test_cache_hit_keeps_mtime_so_etag_is_stable(tmp_path, monkeypatch):
+    """Повторная выдача книги из кэша не меняет mtime файла.
+
+    От mtime считается ETag ответа (FileResponse). touch() на каждом запросе
+    давал каждому Range-куску PDF новый ETag, pdf-range видел «другой файл»
+    и книга не открывалась (02.12). Отметка LRU — в atime.
+    """
+    from backend.app.db.session import engine
+    from backend.calibre import client, sync
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    pdf = cache / "5501.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    os.utime(pdf, OLD)
+    _add_book(engine, 5501, read=True)
+    monkeypatch.setattr(sync, "CALIBRE_CACHE_DIR", cache)
+    monkeypatch.setattr(client, "http_mode", lambda: True)
+    with Session(engine) as s:
+        from sqlmodel import select
+        wid = s.exec(select(Work.id).where(Work.calibre_id == 5501).order_by(Work.id.desc())).first()
+
+    before = pdf.stat().st_mtime_ns
+    assert sync.ensure_cached(wid) == pdf
+    assert sync.ensure_cached(wid) == pdf
+    st = pdf.stat()
+    assert st.st_mtime_ns == before, "mtime изменился — ETag каждого запроса будет новым"
+    assert st.st_atime > OLD[0], "отметка «читали недавно» не поставлена"
+    assert sync._last_used(pdf) == st.st_atime

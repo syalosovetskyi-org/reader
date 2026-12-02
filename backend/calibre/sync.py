@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime
 
 from pathlib import Path
@@ -373,6 +374,12 @@ def _eviction_priority() -> dict[Path, int]:
     return prio
 
 
+def _last_used(p: Path) -> float:
+    """Когда файл кэша последний раз отдавали: atime (ставит ensure_cached), не старше mtime."""
+    st = p.stat()
+    return max(st.st_atime, st.st_mtime)
+
+
 def _evict_cache() -> None:
     """LRU-подрезка кэша: пока суммарный размер > лимита, удаляем файлы.
     Прогресс/закладки не трогаются (они в БД).
@@ -397,7 +404,7 @@ def _evict_cache() -> None:
     except Exception:  # noqa: BLE001 — приоритет не должен ронять саму уборку
         log.warning("Не удалось вычислить приоритет вытеснения", exc_info=True)
         prio = {}
-    for p in sorted(files, key=lambda x: (prio.get(x, 3), x.stat().st_mtime)):
+    for p in sorted(files, key=lambda x: (prio.get(x, 3), _last_used(x))):
         try:
             total -= p.stat().st_size
             p.unlink()
@@ -434,7 +441,12 @@ def ensure_cached(work_id: int) -> Path | None:
     CALIBRE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     dest = CALIBRE_CACHE_DIR / f"{calibre_id}.{fmt}"
     if dest.exists() and dest.stat().st_size > 0:
-        dest.touch()  # обновляем mtime для LRU
+        # Отметка «читали недавно» для LRU — в atime, НЕ в mtime: от mtime
+        # считается ETag ответа, и touch() на каждом запросе давал каждому
+        # Range-куску PDF новый ETag — pdf-range решал, что файл подменили,
+        # и книга не открывалась («PDF изменился на сервере», 02.12).
+        st = dest.stat()
+        os.utime(dest, ns=(time.time_ns(), st.st_mtime_ns))
         return dest
     try:
         path, sha = client.download_book(calibre_id, fmt, dest)
