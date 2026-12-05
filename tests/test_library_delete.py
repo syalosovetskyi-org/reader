@@ -252,3 +252,33 @@ def test_dedup_keeps_separate_uploads_of_same_title(client, tmp_path):
             assert files[name].exists(), name
         prog = session.exec(select(Progress).where(Progress.work_id == ids[1])).first()
         assert prog is not None and prog.locator == "epubcfi(/6/4)"
+
+
+def test_dedup_keeps_calibre_link_being_read(client):
+    """Две calibre-ссылки одной книги (файла нет у обеих): остаётся та, которую читают.
+
+    03.12.2026 выживала случайная: EPUB, который читал Серж, заменился новым стабом PDF,
+    и сохранённое место перестало открываться."""
+    from backend.app.db.models import Progress, utcnow
+    from backend.app.routers.library import _dedup_works
+
+    with Session(engine) as session:
+        fresh = Work(title="Hard Parts Dedup", author="Neal Ford", site="calibre", calibre_id=90922,
+                     file_path="", file_format="pdf", sha1="")
+        session.add(fresh)
+        session.commit()  # id меньше: без правила о чтении выжила бы эта запись
+        reading = Work(title="Hard Parts Dedup", author="Neal Ford", site="calibre", calibre_id=90041,
+                       file_path="", file_format="epub", sha1="")
+        session.add(reading)
+        session.commit()
+        fresh_id, reading_id = fresh.id, reading.id
+        session.add(Progress(work_id=reading_id, ratio=0.06, locator="epubcfi(/6/10!/4)",
+                             last_read_time=utcnow(), source="web"))
+        session.commit()
+
+        _dedup_works(session)
+
+        assert session.get(Work, reading_id) is not None, "удалили книгу, которую читают"
+        assert session.get(Work, fresh_id) is None
+        prog = session.exec(select(Progress).where(Progress.work_id == reading_id)).one()
+        assert prog.locator == "epubcfi(/6/10!/4)"

@@ -61,6 +61,14 @@ def _fsize(p: str) -> int:
 RECENT_READ_DAYS = 30
 
 
+def _recently_read(session: Session, work: Work) -> bool:
+    from datetime import timedelta
+
+    prog = session.exec(select(Progress).where(Progress.work_id == work.id)).first()
+    return bool(prog and prog.last_read_time
+                and prog.last_read_time > utcnow() - timedelta(days=RECENT_READ_DAYS))
+
+
 def _keep_separately(session: Session, keep: Work, dup: Work) -> str:
     """Причина НЕ сливать dup в keep (пустая строка — сливать можно)."""
     from datetime import timedelta
@@ -70,7 +78,12 @@ def _keep_separately(session: Session, keep: Work, dup: Work) -> str:
     if dup.edition_group_id or keep.edition_group_id:
         return "связанное издание (группа изданий)"
     if not dup.file_path:
-        return ""  # стаб без файла (calibre-ссылка) — сливаем как раньше
+        # Стаб без файла (calibre-ссылка) — сливаем как раньше, но не книгу, которую
+        # читают в другом формате: CFI из EPUB в PDF указывает в никуда, место терялось.
+        if ((dup.file_format or "").lower() != (keep.file_format or "").lower()
+                and _recently_read(session, dup)):
+            return f"читается в другом формате ({dup.file_format} vs {keep.file_format})"
+        return ""
     if keep.file_path and dup.sha1 and dup.sha1 == keep.sha1:
         return ""  # тот же файл — настоящий дубль
     if keep.file_path and (dup.file_format or "").lower() != (keep.file_format or "").lower():
@@ -133,7 +146,16 @@ def _dedup_works(session: Session) -> int:
             # автором) — иначе рискуем склеить их с одиночной книгой того же названия.
             if any(w.site == "upload" and not (w.author or "").strip() for w in cl):
                 continue
-            cl.sort(key=lambda w: _fsize(w.file_path), reverse=True)  # полный — первым
+            # Полный файл — первым. У calibre-ссылок файла нет (размер 0 у всех), и раньше
+            # выживала случайная: 03.12 читаемый EPUB заменился новым стабом PDF. Теперь
+            # при равенстве остаётся та, что читали последней, затем более старая запись.
+            read_at = {
+                wid: at.timestamp() for wid, at in session.exec(
+                    select(Progress.work_id, Progress.last_read_time)
+                    .where(Progress.work_id.in_([w.id for w in cl]))
+                ).all() if at
+            }
+            cl.sort(key=lambda w: (-_fsize(w.file_path), -read_at.get(w.id, 0), w.id))
             keep = cl[0]
             for dup in cl[1:]:
                 why = _keep_separately(session, keep, dup)
