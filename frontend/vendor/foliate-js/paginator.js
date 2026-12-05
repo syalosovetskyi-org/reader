@@ -283,7 +283,9 @@ class View {
         })
     }
     render(layout) {
-        if (!layout) return
+        // reader 05.12.2026: отложенный ресайз (80 мс) мог прийти, когда глава уже
+        // выгружена переходом, — TypeError на document null. Рисовать нечего.
+        if (!layout || !this.document) return
         this.#column = layout.flow !== 'scrolled'
         this.#layout = layout
         if (this.#column) this.columnize(layout)
