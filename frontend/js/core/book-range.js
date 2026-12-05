@@ -3,6 +3,7 @@
 // записи (секции, стили, картинки), которые foliate запрашивает по мере
 // листания. Требует от сервера 206 на Range (FileResponse умеет).
 
+const ENTRY_MAX = 8 * 1024 * 1024
 const TRANSIENT = new Set([429, 502, 503, 504])
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -40,7 +41,11 @@ export class HttpRangeReader {
     return this.readUint8Array(offset, size, attempt + 1)
   }
   // Поток данных записи: ZipReader перед usage ставит на стрим offset/size
-  // (границы записи в файле), pull читает их кусками по chunkSize.
+  // (границы записи в файле). Запись известного размера читаем ОДНИМ запросом
+  // (до ENTRY_MAX): foliate грузит картинки главы по очереди и показывает главу
+  // после последней. Кусками по 64 КБ глава 2 «Fundamentals of Software
+  // Architecture» (10 PNG, 4,9 МБ) — 76 запросов подряд, на телефоне больше
+  // минуты (05.12.2026). Размер неизвестен — читаем по chunkSize.
   get readable() {
     const reader = this
     const stream = new ReadableStream({
@@ -51,13 +56,13 @@ export class HttpRangeReader {
         const { offset = 0, size, diskNumberStart } = stream
         const remaining = size == null
           ? reader.chunkSize
-          : Math.min(reader.chunkSize, size - this.chunkOffset)
+          : Math.min(ENTRY_MAX, size - this.chunkOffset)
         const chunk = await reader.readUint8Array(offset + this.chunkOffset, remaining)
         if (diskNumberStart) chunk.diskNumberStart = diskNumberStart
         controller.enqueue(chunk)
         if (this.chunkOffset + remaining >= (size ?? Infinity)
             || (size == null && !chunk.length && remaining === reader.chunkSize)) controller.close()
-        else this.chunkOffset += reader.chunkSize
+        else this.chunkOffset += remaining
       },
     })
     return stream
