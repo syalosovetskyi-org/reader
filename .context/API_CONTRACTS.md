@@ -14,6 +14,15 @@ FastAPI threadpool. Источник — `backend/app/routers/`.
 
 ## Чтение — `reader.py`
 - `GET /api/reader/{id}/file` → бинарь книги (media epub/fb2). foliate грузит на клиенте.
+- `GET /api/reader/{id}/text-pack?fmt=epub` → gzip JSON `{sha1, sections:
+  [{spine, text}]}` из того же файла и spine, что `/file?fmt=epub`, включая
+  готовую EPUB-версию PDF. ETag — SHA-1, поддерживается 304; приватный immutable
+  кэш на год (клиент включает `rev=sha1` в URL). `wip` → 404 «книга пишется:
+  поиск по главам», без EPUB → 404. При `resume-text` сборка ставится в
+  BackgroundTasks; одновременные запросы одной work/SHA-1 разделяют сборку.
+  Диск: `DATA_DIR/text_packs/{work_id}-{sha1}.json.gz`, атомарная запись и
+  удаление старых пакетов работы. Текст — склейка узлов body без script/style,
+  без добавления пробелов между тегами; XML/CDATA и HTML5 fallback как у foliate.
 - `GET /api/reader/{id}/resume-text?fmt=epub` → `{spine, href, html, chapter,
   locator, text_anchor, ratio, sha1, section_fraction, ...}`. Санитизированное тело
   секции EPUB без стилей, картинки — ленивые `/asset?path=...&rev=...` с исходными

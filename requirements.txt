@@ -77,7 +77,9 @@ h11==0.16.0
 html2text==2025.4.15
     # via fanficfare
 html5lib==1.1
-    # via fanficfare
+    # via
+    #   fanficfare
+    #   reader
 httpcore==1.0.9
     # via httpx
 httptools==0.8.0

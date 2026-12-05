@@ -8,7 +8,7 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import Request, APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import Request, APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, JSONResponse
 from sqlmodel import Session
@@ -484,7 +484,7 @@ def _resume_path(work_id: int, fmt: str) -> Path:
 
 
 @router.get("/{work_id}/resume-text")
-def get_resume_text(work_id: int, fmt: str = ""):
+def get_resume_text(work_id: int, background_tasks: BackgroundTasks, fmt: str = ""):
     from sqlmodel import select
     from .. import resume_text
     from ..db.models import Progress
@@ -494,6 +494,11 @@ def get_resume_text(work_id: int, fmt: str = ""):
         path = _resume_path(work_id, fmt)
         revision = _path_sha1(path)
         with Session(engine) as session:
+            work = session.get(Work, work_id)
+            if work.write_status != "wip":
+                from .. import text_pack
+                if not text_pack.pack_path(work_id, revision).exists():
+                    background_tasks.add_task(text_pack.build_background, work_id, revision, path)
             prog = session.exec(select(Progress).where(Progress.work_id == work_id)).first()
             position = {key: getattr(prog, key) for key in (
                 "locator", "text_anchor", "chapter", "ratio", "book_rev", "file_format", "saved_at"
@@ -522,6 +527,40 @@ def get_resume_text(work_id: int, fmt: str = ""):
     except Exception as e:
         log.warning("resume-text work=%s fmt=%s: %s", work_id, fmt, e, exc_info=True)
         raise HTTPException(422, "не удалось прочитать текстовое превью EPUB") from e
+
+
+@router.get("/{work_id}/text-pack")
+def get_text_pack(request: Request, work_id: int, fmt: str = ""):
+    from .. import text_pack
+    from ..db.session import engine
+
+    try:
+        with Session(engine) as session:
+            work = session.get(Work, work_id)
+            if not work:
+                raise HTTPException(404, "книги нет")
+            if work.write_status == "wip":
+                raise HTTPException(404, "книга пишется: поиск по главам")
+        path, actual = _book_path(work_id, fmt)
+        if actual != "epub":
+            raise HTTPException(404, "пакет текста недоступен: готовой EPUB-версии нет")
+        revision = _path_sha1(path)
+        # Обычно уже собран при resume-text; запрос сразу после открытия может
+        # дождаться той же сборки (ensure дедуплицирует по work/SHA-1).
+        packed = text_pack.ensure(work_id, revision, path)
+        headers = {"ETag": f'"{revision}"',
+                   "Cache-Control": "private, max-age=31536000, immutable",
+                   "Content-Encoding": "gzip"}
+        tags = request.headers.get("if-none-match", "").split(",")
+        if any(tag.strip().removeprefix("W/") in {headers["ETag"], "*"} for tag in tags):
+            return Response(status_code=304, headers=headers)
+        return FileResponse(packed, media_type="application/json", headers=headers)
+    except HTTPException as e:
+        log.warning("text-pack work=%s fmt=%s: %s", work_id, fmt, e.detail)
+        raise
+    except Exception as e:
+        log.warning("text-pack work=%s fmt=%s: %s", work_id, fmt, e, exc_info=True)
+        raise HTTPException(422, "не удалось собрать пакет текста EPUB") from e
 
 
 @router.get("/{work_id}/asset")

@@ -526,8 +526,10 @@ export class View extends HTMLElement {
     goRight() {
         return this.book.dir === 'rtl' ? this.prev() : this.next()
     }
-    async * #searchSection(matcher, query, index) {
-        const doc = await this.book.sections[index].createDocument()
+    async * #searchSection(matcher, query, index, visibleDocument) {
+        // ВАЖНО (serg/tasks#3536): подсветка готового text-pack использует DOM
+        // видимой секции, без повторного сетевого чтения её EPUB-записи.
+        const doc = visibleDocument ?? await this.book.sections[index].createDocument()
         for (const { range, excerpt } of matcher(doc, query))
             yield { cfi: this.getCFI(index, range), excerpt }
     }
@@ -552,7 +554,7 @@ export class View extends HTMLElement {
         const matcher = searchMatcher(textWalker,
             { defaultLocale: this.language, ...opts })
         const iter = index != null
-            ? this.#searchSection(matcher, query, index)
+            ? this.#searchSection(matcher, query, index, opts.document)
             : this.#searchBook(matcher, query)
 
         const list = []

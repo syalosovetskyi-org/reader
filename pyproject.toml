@@ -33,6 +33,7 @@ dependencies = [
     # Парсинг страниц (author.today адаптер, мониторинг)
     "beautifulsoup4>=4.12",
     "lxml>=5.2",
+    "html5lib>=1.1",
     # Обход анти-бота ficbook (DDoS-Guard)
     "cloudscraper>=1.2.71",
     # Движок скачивания фанфиков (ficbook/fanfics.me/AO3/ffn)

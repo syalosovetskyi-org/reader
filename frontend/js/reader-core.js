@@ -32,6 +32,7 @@ import { chapterDate } from './core/chapterdate.js'
 import { showResume, hideResume, stopResume, resumePosition, resumeBasePosition, layoutSettled,
          scheduleResume, resumeKey, resumeBaseSavedAt, showResumeText, captureResume, styleResume } from './core/resume-cache.js'
 import { previewTarget } from './core/resume-text.js'
+import { warmTextPack } from './core/text-packs.js'
 
 // Сколько ждать EPUB-версию PDF при открытии, прежде чем показать оригинал.
 const EPUB_WAIT_MS = 12000
@@ -623,6 +624,10 @@ async function openReaderImpl(work, opts = {}) {
   cachedTurned = false
   if (readerView.lastLocation) onRelocate({ detail: readerView.lastLocation })
 
+  const controller = new AbortController()
+  backgroundAbort = controller
+  warmTextPack(work, fmt, currentRev, readerView.book, { signal: controller.signal, current })
+
   // Подтянуть и нарисовать сохранённые подсветки (синк с сервером/Android).
   loadHighlightsWeb()
   // Книга встала на своё место — издания (js/editions.js) решают, не перенести
@@ -634,8 +639,6 @@ async function openReaderImpl(work, opts = {}) {
   if (rangeSource && fmt === 'epub') {
     // Текст уже читается: полная копия тихо собирается в существующем LRU-кэше.
     // Низкий приоритет оставляет запросам читаемых секций преимущество в сети.
-    const controller = new AbortController()
-    backgroundAbort = controller
     fetch(rangeSource.url, { priority: 'low', signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       if (response.headers.get('X-Book-SHA1') !== currentRev) {

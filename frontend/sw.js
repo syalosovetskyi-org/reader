@@ -13,10 +13,10 @@
    НЕ кэшируем: не-GET, кросс-ориджин (Google Fonts и т.п.), редиректы —
    в частности SSO-логин (302 наружу), иначе бы залипала страница входа. */
 
-const SHELL_CACHE = 'reader-shell-v16'
+const SHELL_CACHE = 'reader-shell-v17'
 const API_CACHE = 'reader-api-v1'
 const BOOKS_CACHE = 'reader-books-v1'      // ДОЛЖЕН совпадать с offline.js
-const KEEP = new Set([SHELL_CACHE, API_CACHE, BOOKS_CACHE, 'reader-recent-books-v1', 'reader-pdf-chunks-v1'])
+const KEEP = new Set([SHELL_CACHE, API_CACHE, BOOKS_CACHE, 'reader-recent-books-v1', 'reader-pdf-chunks-v1', 'reader-text-packs-v1'])
 
 // Запасной список на случай, если /api/shell-assets недоступен при установке.
 // Основной список отдаёт сервер обходом каталога (см. FALLBACK ниже и
@@ -37,7 +37,7 @@ const FALLBACK_PRECACHE = [
   '/js/core/fullscreen.js', '/js/core/menu-autohide.js', '/js/core/reader-url.js',
   '/js/core/book-range.js', '/js/core/remote-images.js',
   '/js/jumps.js', '/js/core/jump-stack.js', '/js/core/device.js', '/js/core/progress-sync.js',
-  '/js/core/text-search.js', '/js/pdf-zoom.js',
+  '/js/core/text-search.js', '/js/core/text-packs.js', '/js/pdf-zoom.js',
 ]
 
 // Что класть в офлайн-кэш оболочки. Сервер считает список сам (все .js, стили,
@@ -219,6 +219,9 @@ self.addEventListener('fetch', (e) => {
   }
   // Прочие API: network-first с кэш-фолбэком.
   if (url.pathname.startsWith('/api/')) {
+    // У пакетов свой LRU на 10 книг и ключ с SHA-1. Общий API-кэш создал бы
+    // вторую, невытесняемую копию и мог бы вернуть чужую редакцию.
+    if (/^\/api\/reader\/\d+\/text-pack$/.test(url.pathname)) return
     // Статусы фоновых заданий не кэшируем: кэшированный «done» прошлой
     // проверки выглядел бы как итог текущей, а «running» добавления книги при
     // сбое сети крутил бы ожидание вечно.

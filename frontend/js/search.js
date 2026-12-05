@@ -13,6 +13,7 @@ import { closePanels } from './navigation.js'
 import { navigate } from './jumps.js'
 import { textWalker } from '../vendor/foliate-js/text-walker.js'
 import { normalizeStrs, normalizeQuery, findInSection } from './core/text-search.js'
+import { textPackEligible, textPackFor } from './core/text-packs.js'
 
 const DEBOUNCE_MS = 220
 const MIN_LIVE_LEN = 2   // одну букву ищем только по Enter: тысячи совпадений бесполезны
@@ -23,8 +24,15 @@ const caches = new WeakMap() // book → { sections: Map<i, Promise<entry|null>>
 
 function bookCache(book) {
   let c = caches.get(book)
-  if (!c) { c = { sections: new Map(), labels: null }; caches.set(book, c) }
+  if (!c) { c = { sections: new Map(), packed: new Map(), labels: null }; caches.set(book, c) }
   return c
+}
+
+function documentText(doc) {
+  const { value } = textWalker(doc, function* (strs, makeRange) { yield { strs, makeRange } }).next()
+  if (!value) return null
+  const raw = value.strs.join('')
+  return { sec: normalizeStrs(value.strs), raw, makeRange: value.makeRange }
 }
 
 function sectionText(book, i) {
@@ -34,11 +42,7 @@ function sectionText(book, i) {
     p = (async () => {
       const s = book.sections[i]
       if (!s?.createDocument) return null
-      const doc = await s.createDocument()
-      const { value } = textWalker(doc, function* (strs, makeRange) { yield { strs, makeRange } }).next()
-      if (!value) return null
-      const raw = value.strs.join('')
-      return { sec: normalizeStrs(value.strs), raw, makeRange: value.makeRange }
+      return documentText(await s.createDocument())
     })().catch((e) => {
       // Битая секция не должна ронять весь поиск: пишем в лог и считаем её пустой.
       logErr(`поиск: секция ${i} не открылась`, e)
@@ -95,6 +99,9 @@ function prewarm() {
   if (!book || warming === book) return
   warming = book
   ;(async () => {
+    // У дописанной EPUB не запускаем обход только от открытия панели: пакет
+    // ещё может скачиваться. Если к запросу его нет, runSearch сделает fallback.
+    if (textPackEligible(book)) return
     sectionLabels(book).catch((e) => logErr('поиск: оглавление', e))
     for (let i = 0; i < book.sections.length; i++) {
       if (view?.book !== book) return // книгу закрыли — бросаем
@@ -126,14 +133,25 @@ async function runSearch(q) {
   active = { terms, book }
   const isMulti = needles.length > 1
   const total = book.sections.length
-  const warn = view.book?.rangeMode ? 'Поиск загружает всю книгу… ' : ''
-  const labels = await sectionLabels(book).catch(() => [])
+  const pack = await textPackFor(book)
+  if (seq !== searchSeq) return
+  active.pack = !!pack
+  const warn = !pack && book.rangeMode ? 'Поиск загружает всю книгу… ' : ''
+  const labels = await sectionLabels(book).catch(e => { logErr('поиск: подписи глав', e); return [] })
   if (seq !== searchSeq) return
   let count = 0
   let shown = 0
   let lastPaint = 0
   for (let i = 0; i < total; i++) {
-    const entry = await sectionAhead(book, i)
+    let entry
+    if (pack) {
+      const cached = bookCache(book).packed
+      if (!cached.has(i)) {
+        const raw = pack.sections[i].text
+        cached.set(i, { sec: normalizeStrs([raw]), raw })
+      }
+      entry = cached.get(i)
+    } else entry = await sectionAhead(book, i)
     if (seq !== searchSeq) return
     if (entry) {
       for (let t = 0; t < needles.length; t++) {
@@ -142,10 +160,11 @@ async function runSearch(q) {
           ? findInSection(entry.sec, entry.raw, needles[t]).length // считаем все, рисуем часть
           : hits.length
         count += exact
-        for (const h of hits) {
+        for (const [ordinal, h] of hits.entries()) {
           if (shown >= MAX_SHOWN) break
           const lbl = (labels[i] || '') + (isMulti ? ` [${terms[t]}]` : '')
-          results.append(searchResult(lbl, book, i, entry, h))
+          results.append(searchResult(lbl, book, i, entry, h,
+            pack ? { needle: needles[t], ordinal, count: exact } : null))
           shown++
         }
       }
@@ -166,7 +185,7 @@ async function runSearch(q) {
   highlightVisible()
 }
 
-function searchResult(label, book, index, entry, hit) {
+function searchResult(label, book, index, entry, hit, packed) {
   const ex = hit.excerpt
   const a = document.createElement('a')
   a.className = 'search-result'; a.href = '#'
@@ -176,20 +195,49 @@ function searchResult(label, book, index, entry, hit) {
   a.addEventListener('click', (ev) => {
     ev.preventDefault()
     if (view?.book !== book) return
-    let cfi
-    try {
-      const { startIndex, startOffset, endIndex, endOffset } = hit.range
-      cfi = view.getCFI(index, entry.makeRange(startIndex, startOffset, endIndex, endOffset))
-    } catch (e) {
-      logErr('поиск: не построил ссылку на найденное', e)
-      return
-    }
-    // Переход к найденному — прыжок: место, откуда искали, остаётся в
-    // истории переходов (serg/tasks#1078).
-    navigate('search', () => view.goTo(cfi)).catch((e) => logErr('переход к найденному не удался', e))
+    const reader = view
+    // В историю попадает исходная позиция, до загрузки целевой секции.
+    navigate('search', async () => {
+      let rangeEntry = entry, rangeHit = hit
+      if (packed) {
+        // Рендерер загружает только выбранную секцию. Ищем в её настоящем
+        // DOM: в том числе после HTML fallback foliate для невалидного XHTML.
+        await reader.goTo(index)
+        if (view !== reader || reader.book !== book) return
+        const doc = reader.renderer.getContents().find(c => c.index === index)?.doc
+        const dom = doc && documentText(doc)
+        if (!dom) throw new Error(`секция ${index} недоступна`)
+        const hits = findInSection(dom.sec, dom.raw, packed.needle)
+        let target = hits[packed.ordinal]
+        if (hits.length < packed.count) {
+          console.warn(`поиск: spine=${index}, в DOM ${hits.length} вхождений вместо ${packed.count}; выбираю по контексту`)
+          target = closestByContext(hits, hit)
+        }
+        if (!target) throw new Error(`в DOM секции ${index} нет найденного текста`)
+        rangeEntry = dom
+        rangeHit = target
+      }
+      const { startIndex, startOffset, endIndex, endOffset } = rangeHit.range
+      const cfi = reader.getCFI(index, rangeEntry.makeRange(startIndex, startOffset, endIndex, endOffset))
+      return packed ? reader.select(cfi) : reader.goTo(cfi)
+    }).catch((e) => logErr(`переход к найденному spine=${index} не удался`, e))
     closePanels()
   })
   return a
+}
+
+function closestByContext(hits, original) {
+  const clean = s => normalizeQuery(s.replace(/…/g, ''))
+  const pre = clean(original.excerpt.pre), post = clean(original.excerpt.post)
+  let best = null, bestScore = -1
+  for (const hit of hits) {
+    const a = clean(hit.excerpt.pre), b = clean(hit.excerpt.post)
+    let left = 0, right = 0
+    while (left < Math.min(pre.length, a.length) && pre.at(-left - 1) === a.at(-left - 1)) left++
+    while (right < Math.min(post.length, b.length) && post[right] === b[right]) right++
+    if (left + right > bestScore) { best = hit; bestScore = left + right }
+  }
+  return best
 }
 
 // Подсветка совпадений в секции на экране — силами foliate (он же снимет её
@@ -204,7 +252,14 @@ async function highlightVisible() {
   hlIndex = index
   const my = ++hlSeq
   try {
-    for await (const r of v.search({ query: active.terms[0], index })) {
+    // У пакета подсвечиваем уже открытый DOM: повторный createDocument даже
+    // для видимой главы мог бы снова запросить её байты по Range.
+    const doc = active.pack ? v.renderer.getContents().find(c => c.index === index)?.doc : null
+    if (active.pack && !doc) return
+    // Список ищет по нормализованной строке; foliate — по сырой. Без схлопывания
+    // «ARCHITECTURAL   THINKING» находился в списке, но не подсвечивался.
+    const query = active.terms[0].replace(/\s+/g, ' ')
+    for await (const r of v.search({ query, index, document: doc })) {
       if (my !== hlSeq || r === 'done') break
     }
   } catch (e) {

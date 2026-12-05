@@ -7,10 +7,12 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
+from xml.etree.ElementTree import ParseError
 from zipfile import ZipFile
 
 from bs4 import BeautifulSoup
 from defusedxml.ElementTree import fromstring
+from defusedxml.common import DefusedXmlException
 
 
 def resource_path(base: str, href: str) -> str:
@@ -24,7 +26,7 @@ def resource_path(base: str, href: str) -> str:
 
 
 @lru_cache(maxsize=64)
-def spine_for(path: str, revision: str) -> tuple[tuple[str, int, str], ...]:
+def _spine_items(path: str, revision: str) -> tuple[tuple[str, int, str, str], ...]:
     with ZipFile(path) as book:
         container = fromstring(book.read("META-INF/container.xml"))
         opf_path = next(el.attrib["full-path"] for el in container.iter()
@@ -36,11 +38,68 @@ def spine_for(path: str, revision: str) -> tuple[tuple[str, int, str], ...]:
         for el in opf.iter():
             if el.tag.rsplit("}", 1)[-1] != "itemref":
                 continue
-            href = resource_path(opf_path, items[el.attrib["idref"]]["href"])
-            sections.append((href, book.getinfo(href).file_size, el.get("linear", "yes")))
+            item = items[el.attrib["idref"]]
+            href = resource_path(opf_path, item["href"])
+            sections.append((href, book.getinfo(href).file_size, el.get("linear", "yes"),
+                             item.get("media-type", "application/xhtml+xml")))
         if not sections:
             raise ValueError("в EPUB нет секций spine")
         return tuple(sections)
+
+
+@lru_cache(maxsize=64)
+def spine_for(path: str, revision: str) -> tuple[tuple[str, int, str], ...]:
+    return tuple((href, size, linear) for href, size, linear, _ in _spine_items(path, revision))
+
+
+def body_text(data: bytes, media_type: str = "application/xhtml+xml") -> str:
+    """Те же узлы, что у foliate textWalker: body, без script/style и разделителей.
+
+    XHTML сохраняет CDATA, пробелы, text/tail и границы инлайн-тегов. Для HTML
+    и невалидного XHTML используем HTML5 tree builder, как fallback DOMParser
+    в foliate. Комментарии и processing instructions не являются текстом.
+    """
+    # Zip.js TextWriter, как TextDecoder, читает UTF-8 с заменой битых байтов.
+    source = data.decode("utf-8-sig", errors="replace")
+    root = None
+    if media_type != "text/html":
+        try:
+            root = fromstring(source)
+            if not root.tag.startswith("{"):
+                root = None  # foliate также переключает XHTML без namespace в HTML
+        except (ParseError, DefusedXmlException):
+            pass  # Невалидный XHTML foliate открывает как text/html.
+    if root is None:
+        doc = BeautifulSoup(source, "html5lib")
+        for el in doc.select("script, style"):
+            el.decompose()
+        # У HTML template текст живёт в отдельном DocumentFragment, вне body.
+        for el in doc.select("template"):
+            if el.namespace == "http://www.w3.org/1999/xhtml":
+                el.decompose()
+        return (doc.body or doc).get_text(separator="")
+    body = next((el for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "body"), root)
+
+    def texts(el):
+        if el.tag.rsplit("}", 1)[-1].lower() in {"script", "style"}:
+            return
+        if el.text:
+            yield el.text
+        for child in el:
+            yield from texts(child)
+            if child.tail:
+                yield child.tail
+
+    return "".join(texts(body))
+
+
+def spine_texts(path: str, revision: str):
+    """Общий ZIP/spine reader для полного текста, без чтения картинок."""
+    sections = _spine_items(path, revision)
+    with ZipFile(path) as book:
+        for index, (href, _, _, media_type) in enumerate(sections):
+            with book.open(href) as section:
+                yield {"spine": index, "text": body_text(section.read(), media_type)}
 
 
 def normalized(text: str) -> str:
