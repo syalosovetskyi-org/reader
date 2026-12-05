@@ -82,7 +82,7 @@ function offsetOf(pos, range) {
 
 // Найти якорную фразу в документе секции → DOM-Range (или null). near — Range
 // места из CFI в этой же секции: из нескольких вхождений берём ближайшее к нему.
-function findRange(root, needle, near) {
+export function findRange(root, needle, near) {
   if (!root || needle.length < MIN_ANCHOR_LEN) return null
   const { norm, pos } = buildTextMap(root)
   const hits = findAll(norm, needle)

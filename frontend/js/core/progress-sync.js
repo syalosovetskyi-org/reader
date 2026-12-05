@@ -16,6 +16,13 @@ import { logErr } from './log.js'
 import { identity } from './device.js'
 
 const KEY = 'reader.pendingProgress.v1'
+const paused = new Set()
+
+// Превью удерживает даже досылку старой очереди при событии online.
+export function pauseProgress(workId) { paused.add(String(workId)) }
+export function resumeProgress(workId) {
+  paused.delete(String(workId))
+}
 
 // Ревизия серверной позиции, которую знает ЭТА вкладка: из GET при открытии,
 // из ответов PUT, из повторного GET при возврате во вкладку.
@@ -63,6 +70,7 @@ export function commitPosition(workId, pos, { keepalive = false, replay = false,
 }
 
 async function send(workId, body, keepalive) {
+  if (paused.has(String(workId))) return false
   try {
     const r = await fetch(`/api/progress/${workId}`, {
       method: 'PUT',

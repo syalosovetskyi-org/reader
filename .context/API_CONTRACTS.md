@@ -14,6 +14,15 @@ FastAPI threadpool. Источник — `backend/app/routers/`.
 
 ## Чтение — `reader.py`
 - `GET /api/reader/{id}/file` → бинарь книги (media epub/fb2). foliate грузит на клиенте.
+- `GET /api/reader/{id}/resume-text?fmt=epub` → `{spine, href, html, chapter,
+  locator, text_anchor, ratio, sha1, section_fraction, ...}`. Санитизированное тело
+  секции EPUB без стилей, картинки — ленивые `/asset?path=...&rev=...` с исходными
+  width/height. Секция: CFI → поиск якоря → доля по размерам spine. Готовая
+  конвертация приоритетна; без EPUB — 404, без запуска конвертации. `no-store`:
+  прогресс всегда свежий; тело секции кэшируется по work/SHA-1/spine.
+- `GET /api/reader/{id}/asset?path=...&rev=...` → запись ZIP с Content-Type,
+  приватным кэшем и ETag/304. Пути вне ZIP отклоняются; чужая редакция — 409.
+  `fmt=pdf` выбирает оригинал, как у `/file?fmt=pdf` (синоним `original=1`).
 - `GET /api/reader/{id}/cover` → файл обложки (404 если нет → фронт рисует заглушку).
 
 ## Прогресс — `progress.py`

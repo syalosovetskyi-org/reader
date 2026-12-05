@@ -30,7 +30,8 @@ import { samePos } from './core/jump-stack.js'
 import { collapse } from '../vendor/foliate-js/epubcfi.js'
 import { chapterDate } from './core/chapterdate.js'
 import { showResume, hideResume, stopResume, resumePosition, resumeBasePosition, layoutSettled,
-         scheduleResume, resumeKey, resumeBaseSavedAt } from './core/resume-cache.js'
+         scheduleResume, resumeKey, resumeBaseSavedAt, showResumeText, captureResume, styleResume } from './core/resume-cache.js'
+import { previewTarget } from './core/resume-text.js'
 
 // Сколько ждать EPUB-версию PDF при открытии, прежде чем показать оригинал.
 const EPUB_WAIT_MS = 12000
@@ -41,6 +42,8 @@ let openGeneration = 0
 let opening = false
 let openedFile = null
 let originalFile = false
+let resumeAbort = null
+let backgroundAbort = null
 
 // Общий путь открытия сохраняет позицию и переносит долю между форматами.
 let formatTarget = null
@@ -196,6 +199,10 @@ export function disposeReader() {
   if (currentWork) flushPosition()
   cachedTurned = false
   openGeneration++
+  resumeAbort?.abort()
+  resumeAbort = null
+  backgroundAbort?.abort()
+  backgroundAbort = null
   stopResume()
   try { view?.close() } catch {}
   view?.book?.destroy?.()
@@ -330,17 +337,44 @@ async function openReaderImpl(work, opts = {}) {
   // иначе тянем с сервера. Помогает на телефоне при плохом коннекте.
   let cachedTarget = null, cachedSnapshot = null, cachedMoved = false, cachedSave = null
   const cachedKey = resumeKey(work, prefs, $('#view-host'))
-  await showResume(work, prefs, $('#view-host'), opts, (pos, moved, snapshot) => {
+  const onCachedPosition = (pos, moved, snapshot) => {
     cachedTarget = pos; cachedSnapshot = snapshot; cachedMoved ||= moved
     setLastCfi(pos.locator); setLastAnchor(pos.text_anchor); setLastFraction(pos.ratio)
     setChapterTitle(pos.chapter)
     updateProgress({ fraction: pos.ratio })
     // Перелистывание кеша НЕ пишем сразу: живой ответ сервера может оказаться
     // новее (дочитали на другом устройстве) — решаем, когда он придёт.
-    if (moved) { cachedTurned = true; cachedSave = pos }
-  })
+    if (moved) { cachedTurned = true; cachedSave = pos; releaseHold() }
+  }
+  const hasResume = await showResume(work, prefs, $('#view-host'), opts, onCachedPosition)
   if (!current()) return
-  const cachedBase = resumeBasePosition()
+  let cachedBase = resumeBasePosition(), acceptingResume = true
+  if (!hasResume && !opts.jump && !opts.original && !opts.serverProgress) {
+    const controller = new AbortController()
+    resumeAbort = controller
+    const url = `/api/reader/${work.id}/resume-text?fmt=${encodeURIComponent(opts.fmt || selectedFormat || '')}`
+    fetch(url, { signal: controller.signal, cache: 'no-store' }).then(async response => {
+      if (!response.ok) {
+        const text = await response.text()
+        let detail = text
+        try {
+          const error = JSON.parse(text)
+          detail = typeof error?.detail === 'string' ? error.detail : JSON.stringify(error?.detail ?? error)
+        } catch { /* Текстовый ответ прокси сохраняем как причину отказа. */ }
+        throw new Error(`${response.status}: ${detail || response.statusText}`)
+      }
+      const data = await response.json()
+      if (typeof data.html !== 'string' || !Number.isInteger(data.spine)) throw new Error('некорректный ответ')
+      if (!current() || !acceptingResume) return
+      // Неотправленное место этого устройства новее серверного превью.
+      if (pending?.saved_at > (data.saved_at || 0)) return
+      if (showResumeText(data, work, prefs, $('#view-host'), resumeCSS, onCachedPosition)) {
+        cachedBase = resumeBasePosition()
+      }
+    }).catch(e => {
+      if (e.name !== 'AbortError') console.warn(`resume-text work=${work.id}:`, e)
+    })
+  }
   const offline = await checkedOfflineBook(work.id)
   if (!current()) return
   let badge = document.getElementById('reader-offline-warning')
@@ -487,6 +521,7 @@ async function openReaderImpl(work, opts = {}) {
   // Восстановить позицию: текстовый якорь (устойчив к пересборке книги), иначе
   // CFI, иначе доля (напр. импорт из ReadEra), иначе начало. См. core/position.js.
   let prog = opts.serverProgress || await progP
+  acceptingResume = false
   currentRev = await revP
   if (!current()) return
   // Ревизия, от которой эта вкладка читает: её несёт каждый PUT (base_rev).
@@ -494,19 +529,26 @@ async function openReaderImpl(work, opts = {}) {
   // Неотправленная позиция (закрыли без сети, PWA убили до PUT) новее
   // серверной — она и есть место, где остановились. Досылаем её же.
   const pend = pendingFor(work.id)
+  let deferredReplay = null
   if (!opts.serverProgress && pend?.body && pend.saved_at > serverSavedAt(prog)) {
     prog = { ...(prog || {}), ...pend.body }
-    commitPosition(work.id, pend.body, { replay: true, savedAt: pend.saved_at })
+    if (resumePosition()) deferredReplay = pend
+    else commitPosition(work.id, pend.body, { replay: true, savedAt: pend.saved_at })
   }
   const base = cachedBase
   // Более новая позиция с сервера (другое устройство) побеждает кеш страниц,
   // даже если его успели полистать: кеш старше — его листание тоже.
   const sameAsServer = prog && prog.locator && base && collapse(prog.locator) === collapse(base.locator)
     && sameAnchor(prog.text_anchor, base.text_anchor)
+  const sameTextBase = cachedSnapshot?.textPreview && base && prog
+    && (prog.locator || '') === (base.locator || '') && sameAnchor(prog.text_anchor, base.text_anchor)
+    && prog.ratio === base.ratio && cachedSnapshot.sha1 === currentRev
   const serverNewer = prog && serverSavedAt(prog) > resumeBaseSavedAt()
-  const samePosition = !opts.serverProgress && base && positionForFormat(prog, fmt) === prog && fmt !== 'pdf' && (!prog || sameAsServer || (cachedMoved && !serverNewer))
+  const sameRevision = !cachedSnapshot?.textPreview || cachedSnapshot.sha1 === currentRev
+  const compatiblePosition = positionForFormat(prog, fmt) === prog
+  const samePosition = !opts.serverProgress && base && sameRevision && (compatiblePosition || sameTextBase) && fmt !== 'pdf' && (!prog || sameAsServer || sameTextBase || (cachedMoved && !serverNewer))
+  // Устаревшее превью (сервер новее, другая ревизия) не держим на экране, пока грузится книга.
   if (base && !samePosition) { hideResume(); cachedSave = null; cachedTurned = false }
-  if (cachedSave) { savePosition({ ...cachedSave, book_rev: '' }); cachedSave = null }
   // Позиция, с которой книга открывается, — точка отсчёта для признака прыжка:
   // иначе первый же релокейт после восстановления выглядел бы скачком с нуля.
   setLastFraction(prog?.ratio || 0)
@@ -521,8 +563,9 @@ async function openReaderImpl(work, opts = {}) {
     rememberOrigin(prog, 'open')
     // Глава выбрана человеком — это его действие, место пишем сразу.
     holdSaves = false
-  } else if (samePosition && cachedTarget) {
-    await readerView.init({ lastLocation: cachedTarget.locator })
+  } else if (samePosition && cachedTarget && ((compatiblePosition && cachedTarget.locator) || cachedSnapshot?.moved)) {
+    const target = await previewTarget(readerView, cachedTarget, cachedSnapshot)
+    await readerView.init({ lastLocation: target })
   } else {
     const restored = await restorePosition(readerView, prog, currentRev, fmt)
     // Неудачный переход не должен записать начало поверх сохранённой доли.
@@ -530,13 +573,28 @@ async function openReaderImpl(work, opts = {}) {
   }
   if (!current()) return
   // The reader may have turned cached pages while the live view was loading.
-  while (samePosition && cachedTarget && (readerView.lastLocation?.cfi && collapse(readerView.lastLocation.cfi)) !== collapse(cachedTarget.locator)) {
+  while (samePosition && cachedTarget && !cachedSnapshot?.textPreview && (readerView.lastLocation?.cfi && collapse(readerView.lastLocation.cfi)) !== collapse(cachedTarget.locator)) {
     const target = cachedTarget.locator
     await readerView.goTo(target)
     if (!current()) return
     if (cachedTarget?.locator === target) break
   }
-  if (samePosition && cachedSnapshot && cachedKey === resumeKey(work, prefs, $('#view-host'))) {
+  if (samePosition && cachedSnapshot?.textPreview) {
+    let position
+    do {
+      captureResume()
+      position = cachedTarget
+      const target = await previewTarget(readerView, position, cachedSnapshot)
+      if (target) await readerView.goTo(target)
+      const doc = readerView.renderer.getContents?.()[0]?.doc
+      if (doc?.fonts?.ready) await Promise.race([doc.fonts.ready, sleep(2500)])
+      await sleep(120)
+      await layoutSettled(readerView)
+      if (!current()) return
+      if (target) await readerView.goTo(target)
+      captureResume()
+    } while (position !== cachedTarget)
+  } else if (samePosition && cachedSnapshot && cachedKey === resumeKey(work, prefs, $('#view-host'))) {
     let target
     do {
       target = cachedTarget.locator
@@ -552,6 +610,10 @@ async function openReaderImpl(work, opts = {}) {
     if (!current()) return
   }
   hideResume()
+  if (deferredReplay) commitPosition(work.id, deferredReplay.body,
+    { replay: true, savedAt: deferredReplay.saved_at })
+  // Только живая книга даёт CFI прочитанного в превью абзаца.
+  if (samePosition && cachedSave) { savePosition(livePosition()); cachedSave = null }
   // Позиция с сервера не пришла и неотправленной нет — место неизвестно.
   if (!prog && !opts.jump && !samePosition) {
     holdSaves = true
@@ -569,6 +631,22 @@ async function openReaderImpl(work, opts = {}) {
   document.dispatchEvent(new CustomEvent('reader-opened', {
     detail: { work, prog: prog || null, fmt, view: readerView, current },
   }))
+  if (rangeSource && fmt === 'epub') {
+    // Текст уже читается: полная копия тихо собирается в существующем LRU-кэше.
+    // Низкий приоритет оставляет запросам читаемых секций преимущество в сети.
+    const controller = new AbortController()
+    backgroundAbort = controller
+    fetch(rangeSource.url, { priority: 'low', signal: controller.signal }).then(async response => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      if (response.headers.get('X-Book-SHA1') !== currentRev) {
+        await response.body?.cancel()
+        throw new Error('редакция фоновой копии отличается от открытой книги')
+      }
+      await storeRecent(rangeSource.url, response)
+    }).catch(e => {
+      if (e.name !== 'AbortError') console.warn(`фоновая копия work=${work.id}:`, e)
+    })
+  }
 }
 
 function onRelocate(e) {
@@ -703,6 +781,13 @@ function bookCSS() {
 // opts.work/opts.host — для второй книги разделённого экрана (serg/tasks#3240):
 // у неё своя книга и своя область, а не открытые в читалке.
 // Что applyViewStyles уже выставил документу главы: bookCSS() по doc.
+function resumeCSS() {
+  const side = MARGIN_SIDE_PCT[prefs.marginLevel] ?? MARGIN_SIDE_PCT[2]
+  const width = MARGIN_INLINE[prefs.marginLevel] || 690
+  const margin = MARGIN_GAP[prefs.marginLevel] ?? MARGIN_GAP[2]
+  return bookCSS() + `body { box-sizing:border-box; max-width:${prefs.flow === 'scrolled' ? 'none' : width + 'px'};
+    margin:0 auto; padding:${margin}px ${side}%; }`
+}
 const appliedCSS = new WeakMap()
 
 // opts.onlyIfChanged — вызов после изменения размера окна (полный экран, поворот).
@@ -712,6 +797,7 @@ const appliedCSS = new WeakMap()
 // ещё две переверстки подряд, и на длинной главе после нажатия F текст появлялся
 // через 3–5 с (Серж 28.11.2026). Здесь ставим только то, что реально изменилось.
 export function applyViewStyles(target = view, opts = {}) {
+  if (!opts.host) styleResume()
   if (!target || !target.renderer) return
   const r = target.renderer
   const setAttr = opts.onlyIfChanged

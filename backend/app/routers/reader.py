@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import Request, APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, JSONResponse
 from sqlmodel import Session
 
 from .. import booktoc, chapterdates, config, covers, imagegen, manual_cover
@@ -344,7 +344,7 @@ def get_pdf_crop(request: Request, work_id: int, session: Session = Depends(get_
 @router.head("/{work_id}/file")
 @router.get("/{work_id}/file")
 def get_book_file(
-    request: Request, work_id: int, original: bool = False
+    request: Request, work_id: int, original: bool = False, fmt: str = ""
 ) -> Response:
     """Бинарь книги (EPUB/FB2). foliate-js грузит и рендерит его на клиенте.
 
@@ -358,6 +358,7 @@ def get_book_file(
     пул и книга «висла, срабатывала со второй попытки»."""
     from ..db.session import engine
 
+    original = original or bool(fmt and fmt != "epub")
     with Session(engine) as session:
         work = session.get(Work, work_id)
         if not work:
@@ -427,7 +428,7 @@ def get_book_file(
     return resp
 
 
-def _book_path(work_id: int) -> tuple[Path, str]:
+def _book_path(work_id: int, fmt: str = "") -> tuple[Path, str]:
     """Путь к файлу книги и его формат — тот же выбор, что у GET /file.
 
     EPUB-версия (конвертация PDF) приоритетнее оригинала: читают её, значит и
@@ -444,7 +445,7 @@ def _book_path(work_id: int) -> tuple[Path, str]:
         file_format = (work.file_format or "").lower()
         converted = work.converted_path if work.converted_status == "ready" else ""
 
-    if converted:
+    if converted and (not fmt or fmt == "epub"):
         cpath = Path(converted)
         if cpath.exists():
             return cpath, "epub"
@@ -462,6 +463,99 @@ def _book_path(work_id: int) -> tuple[Path, str]:
     if not path.exists():
         raise HTTPException(410, "файл книги отсутствует на диске")
     return path, file_format
+
+
+def _resume_path(work_id: int, fmt: str) -> Path:
+    from ..db.session import engine
+
+    # Не скачиваем исходный PDF/FB2 ради заведомо невозможного превью.
+    with Session(engine) as session:
+        work = session.get(Work, work_id)
+        if not work:
+            raise HTTPException(404, "книги нет")
+        converted = (work.converted_status == "ready" and work.converted_path
+                     and Path(work.converted_path).exists() and (not fmt or fmt == "epub"))
+        if work.file_format != "epub" and not converted:
+            raise HTTPException(404, "текстовое превью недоступно: готовой EPUB-версии нет")
+    path, actual = _book_path(work_id, fmt)
+    if actual != "epub":
+        raise HTTPException(404, "текстовое превью недоступно: готовой EPUB-версии нет")
+    return path
+
+
+@router.get("/{work_id}/resume-text")
+def get_resume_text(work_id: int, fmt: str = ""):
+    from sqlmodel import select
+    from .. import resume_text
+    from ..db.models import Progress
+    from ..db.session import engine
+
+    try:
+        path = _resume_path(work_id, fmt)
+        revision = _path_sha1(path)
+        with Session(engine) as session:
+            prog = session.exec(select(Progress).where(Progress.work_id == work_id)).first()
+            position = {key: getattr(prog, key) for key in (
+                "locator", "text_anchor", "chapter", "ratio", "book_rev", "file_format", "saved_at"
+            )} if prog else {"locator": "", "text_anchor": "", "chapter": "", "ratio": 0}
+        # PDF-CFI относится к оригиналу, при конвертации переносится только доля.
+        selection = position
+        if position.get("file_format") == "pdf" or (
+            position["locator"].startswith("epubcfi(") and "!" not in position["locator"]
+        ):
+            selection = {"ratio": position["ratio"]}
+        sections = resume_text.spine_for(str(path), revision)
+        index = resume_text.select_spine(path, sections, selection)
+        sizes = [size if linear != "no" else 0 for _, size, linear in sections]
+        before = sum(sizes[:index])
+        fraction = max(0, min(1, (position["ratio"] * sum(sizes) - before) / (sizes[index] or 1)))
+        return JSONResponse(
+            content={
+                **position, "spine": index, "href": sections[index][0], "sha1": revision,
+                "section_fraction": fraction,
+                "html": resume_text.section_html(work_id, revision, index, str(path)),
+            }, headers={"Cache-Control": "no-store"},
+        )
+    except HTTPException as e:
+        log.warning("resume-text work=%s fmt=%s: %s", work_id, fmt, e.detail)
+        raise
+    except Exception as e:
+        log.warning("resume-text work=%s fmt=%s: %s", work_id, fmt, e, exc_info=True)
+        raise HTTPException(422, "не удалось прочитать текстовое превью EPUB") from e
+
+
+@router.get("/{work_id}/asset")
+def get_book_asset(request: Request, work_id: int, path: str, fmt: str = "", rev: str = ""):
+    import mimetypes
+    from zipfile import ZipFile
+    from ..resume_text import resource_path
+
+    try:
+        book_path = _resume_path(work_id, fmt)
+        if rev and rev != _path_sha1(book_path):
+            raise HTTPException(409, "файл книги изменился: откройте книгу заново")
+        name = resource_path("", path)
+        with ZipFile(book_path) as book:
+            info = book.getinfo(name)
+            # Валидация по записи и редакции файла без чтения всей книги/картинки.
+            etag = f'"{book_path.stat().st_mtime_ns}-{info.CRC}-{info.file_size}"'
+            headers = {"Cache-Control": "private, max-age=86400", "ETag": etag,
+                       "X-Content-Type-Options": "nosniff",
+                       "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'"}
+            if request.headers.get("if-none-match") == etag:
+                return Response(status_code=304, headers=headers)
+            data = book.read(info)
+        return Response(data, media_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+                        headers=headers)
+    except HTTPException as e:
+        log.warning("asset work=%s path=%r: %s", work_id, path, e.detail)
+        raise
+    except (KeyError, ValueError) as e:
+        log.warning("asset work=%s path=%r: %s", work_id, path, e)
+        raise HTTPException(404, "ресурс EPUB не найден") from e
+    except Exception as e:
+        log.warning("asset work=%s path=%r: %s", work_id, path, e, exc_info=True)
+        raise HTTPException(422, "не удалось прочитать ресурс EPUB") from e
 
 
 # Сбор дат глав ходит в сеть (страница произведения у источника) и может занять

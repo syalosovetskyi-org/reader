@@ -1,6 +1,8 @@
 import { deferRemoteImages } from './remote-images.js'
 import { inlineImagesOnLoad } from './inline-images.js'
 import { captureAnchor } from './position.js'
+import { textPreview } from './resume-text.js'
+import { pauseProgress, resumeProgress } from './progress-sync.js'
 // Persistent, already laid-out resume pages. The live reader warms a separate
 // view; it never moves the visible reader to produce the ±10 page window.
 const DB = 'reader-resume-v1'
@@ -219,6 +221,7 @@ export async function showResume(work, prefs, host, opts = {}, onPosition) {
     if (!record || record.key !== resumeKey(work, prefs, host) || !record.pages[record.center]) return false
     active = { record, work, prefs, index: record.center, host, onPosition, base: record.pages[record.center].position,
       baseSavedAt: record.savedAt || 0 }
+    pauseProgress(work.id)
     showPage()
     return true
   } catch { return false }
@@ -228,8 +231,32 @@ export function resumeBasePosition() { return active?.base || null }
 // Когда кешированная позиция была записана (мс): сравнивается с серверной —
 // более новая с другого устройства побеждает кеш (serg/tasks#1853).
 export function resumeBaseSavedAt() { return active?.baseSavedAt || 0 }
+export function showResumeText(data, work, prefs, host, css, onPosition) {
+  if (active) return false
+  const { locator, text_anchor, ratio, chapter, saved_at, file_format, book_rev } = data
+  const position = { locator, text_anchor, ratio, chapter, saved_at, file_format, book_rev }
+  const page = { position, textPreview: true, spine: data.spine, sha1: data.sha1 }
+  const record = { key: resumeKey(work, prefs, host), pages: [page] }
+  active = { record, work, prefs, host, index: 0, onPosition, base: position,
+    baseSavedAt: data.saved_at || 0 }
+  pauseProgress(work.id)
+  const state = active
+  state.text = textPreview(data, host, css, (pos, snapshot) => {
+    if (active !== state) return
+    if (page.moved && page.position.text_anchor === pos.text_anchor) return
+    page.position = { ...position, locator: pos.locator, text_anchor: pos.text_anchor,
+      file_format: 'epub', book_rev: data.sha1 }
+    Object.assign(page, snapshot)
+    onPosition(page.position, true, page)
+  })
+  onPosition(position, false, page)
+  return true
+}
+export function captureResume() { active?.text?.capture() }
+export function styleResume() { active?.text?.updateStyle() }
 export function turnResume(dir) {
   if (!active) return false
+  if (active.text) { active.text.turn(dir); return true }
   if (active.record.key !== resumeKey(active.work, active.prefs, active.host)) {
     hideResume(); return false
   }
@@ -249,6 +276,7 @@ export function hideResume() {
   if (!active) return
   active.host.querySelectorAll('.resume-page').forEach(el => el.remove())
   delete active.host.dataset.resumeVisible
+  resumeProgress(active.work.id)
   active = null
 }
 
@@ -353,5 +381,5 @@ export function scheduleResume(view, work, prefs, host, applyStyles, original = 
 }
 
 window.addEventListener('resize', () => {
-  if (active && active.record.key !== resumeKey(active.work, active.prefs, active.host)) hideResume()
+  if (active && !active.text && active.record.key !== resumeKey(active.work, active.prefs, active.host)) hideResume()
 })

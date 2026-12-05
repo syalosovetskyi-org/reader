@@ -74,7 +74,7 @@ console.log('ok: service worker network bypass and offline fallback')
 
 globalThis.window = new EventTarget()
 globalThis.document = new EventTarget()
-const { commitPosition, pendingFor, replayPending } = await import('../../frontend/js/core/progress-sync.js')
+const { commitPosition, pendingFor, replayPending, pauseProgress, resumeProgress } = await import('../../frontend/js/core/progress-sync.js')
 let conflict
 document.addEventListener('reader-revision-conflict', e => { conflict = e.detail })
 globalThis.fetch = async () => Response.json({ progress: { locator: 'phone' }, file_rev: 'new' }, { status: 409 })
@@ -85,3 +85,23 @@ assert.equal(conflict.file_rev, 'new')
 globalThis.fetch = async () => { throw new Error('rejected position must not replay') }
 await replayPending()
 console.log('ok: 409 dispatches authoritative position and removes rejected replay')
+
+// Превью не выпускает PUT даже при закрытии вкладки или восстановлении сети.
+const sent = []
+globalThis.fetch = async (url, opts) => {
+  sent.push({ url, body: JSON.parse(opts.body) })
+  return Response.json({ rev: 1 })
+}
+pauseProgress(1)
+assert.equal(await commitPosition(1, { ratio: .6, text_anchor: 'прочитано в превью' }, { keepalive: true }), false)
+assert.ok(pendingFor(1), 'прочитанное остаётся локально до передачи живой книге')
+await replayPending()
+assert.equal(sent.length, 0)
+await commitPosition(2, { ratio: .2 })
+assert.equal(sent.length, 1, 'удерживается только книга с превью')
+resumeProgress(1)
+await replayPending()
+assert.equal(sent.length, 2)
+assert.equal(sent[1].body.text_anchor, 'прочитано в превью')
+assert.equal(pendingFor(1), null)
+console.log('ok: preview blocks PUT and replay, preserves local queue, releases after handoff')
