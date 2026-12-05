@@ -667,7 +667,12 @@ function bookCSS() {
   return `${gf ? `@import url('${gf}');` : ''}
     html, body { color-scheme: ${colorScheme}; background: ${bg} !important; color: ${fg} !important; }
     html { font-size: ${Math.round(prefs.fontScale * 100)}%; }
-    body { font-family: ${fam}; }
+    body { font-family: ${fam} !important; }
+    /* Книги задают свой шрифт на блоках и абзацах (O'Reilly: serif на div главы), и
+       выбор в «Aa» ничего не менял. Код, формулы и SVG остаются со своим шрифтом. */
+    body *:not(pre, pre *, code, code *, kbd, kbd *, samp, samp *, tt, tt *, math, math *, svg, svg *) {
+      font-family: inherit !important;
+    }
     /* Обложки O'Reilly и др.: body{position:absolute;width:100%;display:table}.
        В страницах html растягивается на все колонки, «100%» — это уже вся
        ширина главы, и картинка центруется на сотой странице: первая пустая
