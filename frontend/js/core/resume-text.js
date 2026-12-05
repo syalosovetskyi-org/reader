@@ -63,12 +63,17 @@ export function textPreview(data, host, css, onMove) {
     // Ссылки превью не должны увести iframe на другой документ.
     doc.addEventListener('click', e => { if (e.target.closest('a')) e.preventDefault() })
     host.dataset.resumeVisible = 'true'
+    // Картинки — только после показа текста (см. deferImages).
+    for (const img of doc.querySelectorAll('img[data-preview-src]')) {
+      img.src = img.dataset.previewSrc
+      img.removeAttribute('data-preview-src')
+    }
   }, { once: true })
   // Дополнительная граница: серверный HTML остаётся инертным даже при ошибке санитайзера.
   frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com;">
     <style>html { overflow-anchor:none } body { margin:0; padding:24px 6%; line-height:1.55 } img { max-width:100%;height:auto }</style>
-    </head><body>${data.html}</body></html>`
+    </head><body>${deferImages(data.html)}</body></html>`
   layer.append(frame); host.append(layer)
   return { turn: scroll, capture: () => {
     // Нативный scroll может ещё ждать очереди событий в момент передачи.
@@ -87,3 +92,17 @@ export async function previewTarget(view, position, page) {
   if (!range) throw new Error(`resume-text: абзац не найден в секции ${page.spine}`)
   return view.getCFI(page.spine, range)
 }
+
+// Картинки в первом экране грузятся сразу и при loading=lazy, а load рамки ждёт
+// их все: на телефонной сети превью «Fundamentals of Software Architecture»
+// появлялось через 2,5 с после ответа сервера (7 PNG в начале главы). Адреса
+// ставим после показа текста; ширина и высота из атрибутов держат место.
+function deferImages(html) {
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
+  for (const img of doc.querySelectorAll('img[src]')) {
+    img.dataset.previewSrc = img.getAttribute('src')
+    img.removeAttribute('src')
+  }
+  return doc.body.innerHTML
+}
+
