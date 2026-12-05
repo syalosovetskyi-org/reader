@@ -707,6 +707,7 @@ class Loader {
     #cache = new Map()
     #children = new Map()
     #refCount = new Map()
+    #inflight = new Map()
     eventTarget = new EventTarget()
     constructor({ loadText, loadBlob, resources }) {
         this.loadText = loadText
@@ -773,6 +774,20 @@ class Loader {
 
         const parent = parents.at(-1)
         if (this.#cache.has(href)) return this.ref(href, parent)
+        // Тот же ресурс уже грузится параллельной веткой — ждём её, а не качаем второй раз.
+        const inflight = this.#inflight.get(href)
+        if (inflight) {
+            await inflight.catch(() => {})
+            if (this.#cache.has(href)) return this.ref(href, parent)
+        }
+        const job = this.#loadItemNow(item, parents, isScript, parent)
+        this.#inflight.set(href, job)
+        try { return await job } finally {
+            if (this.#inflight.get(href) === job) this.#inflight.delete(href)
+        }
+    }
+    async #loadItemNow(item, parents, isScript, parent) {
+        const { href, mediaType } = item
 
         const shouldReplace =
             (isScript || [MIME.XHTML, MIME.HTML, MIME.CSS, MIME.SVG].includes(mediaType))
@@ -837,20 +852,24 @@ class Loader {
                 }
             }
             // replace hrefs (excluding anchors)
+            // Ресурсы секции грузим ПАРАЛЛЕЛЬНО (reader, 05.12.2026): по очереди глава
+            // с 10 картинками по сети — 10 круговых задержек подряд, на телефоне минута.
             const replace = async (el, attr) => el.setAttribute(attr,
                 await this.loadHref(el.getAttribute(attr), href, parents))
-            for (const el of doc.querySelectorAll('link[href]')) await replace(el, 'href')
-            for (const el of doc.querySelectorAll('[src]')) await replace(el, 'src')
-            for (const el of doc.querySelectorAll('[poster]')) await replace(el, 'poster')
-            for (const el of doc.querySelectorAll('object[data]')) await replace(el, 'data')
+            const jobs = []
+            for (const el of doc.querySelectorAll('link[href]')) jobs.push(replace(el, 'href'))
+            for (const el of doc.querySelectorAll('[src]')) jobs.push(replace(el, 'src'))
+            for (const el of doc.querySelectorAll('[poster]')) jobs.push(replace(el, 'poster'))
+            for (const el of doc.querySelectorAll('object[data]')) jobs.push(replace(el, 'data'))
             for (const el of doc.querySelectorAll('[*|href]:not([href])'))
-                el.setAttributeNS(NS.XLINK, 'href', await this.loadHref(
-                    el.getAttributeNS(NS.XLINK, 'href'), href, parents))
+                jobs.push(this.loadHref(el.getAttributeNS(NS.XLINK, 'href'), href, parents)
+                    .then(url => el.setAttributeNS(NS.XLINK, 'href', url)))
             for (const el of doc.querySelectorAll('[srcset]'))
-                el.setAttribute('srcset', await replaceSeries(el.getAttribute('srcset'),
+                jobs.push(replaceSeries(el.getAttribute('srcset'),
                     /(\s*)(.+?)\s*((?:\s[\d.]+[wx])+\s*(?:,|$)|,\s+|$)/g,
                     (_, p1, p2, p3) => this.loadHref(p2, href, parents)
-                        .then(p2 => `${p1}${p2}${p3}`)))
+                        .then(p2 => `${p1}${p2}${p3}`)).then(v => el.setAttribute('srcset', v)))
+            await Promise.all(jobs)
             // replace inline styles
             for (const el of doc.querySelectorAll('style'))
                 if (el.textContent) el.textContent =

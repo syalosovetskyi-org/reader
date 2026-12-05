@@ -158,22 +158,39 @@ async function findAnchorCfi(view, pos) {
     try { return await sections[i]?.createDocument?.() } catch { return null }
   }
   const order = sectionOrder(sections.length, hints)
+  const tryDoc = (i, doc, needle) => {
+    let near = null
+    if (i === cfiIndex) {
+      try { near = view.resolveCFI(pos.locator).anchor(doc) } catch { /* CFI не ложится на новую разметку */ }
+    }
+    const range = findRange(doc.body || doc.documentElement, needle, near)
+    if (!range) return null
+    try {
+      return view.getCFI(i, range)
+    } catch (e) {
+      logErr('getCFI for anchor failed', e)
+      return null
+    }
+  }
+  // Сперва секции-подсказки (из CFI, по названию главы, по доле) — со ВСЕМИ
+  // вариантами фразы. Раньше полная фраза искалась по всей книге, и только потом
+  // короткая: в другом издании (фраза кончается иначе) это загрузка всех глав
+  // подряд до показа страницы — 25 с на телефоне (05.12.2026).
+  const hinted = order.slice(0, new Set(hints.filter(i => i >= 0 && i < sections.length)).size)
+  for (const i of hinted) {
+    const doc = await docOf(i)
+    if (!doc) continue
+    for (const needle of needles) {
+      const cfi = tryDoc(i, doc, needle)
+      if (cfi) return cfi
+    }
+  }
   for (const needle of needles) {
-    for (const i of order) {
+    for (const i of order.slice(hinted.length)) {
       const doc = await docOf(i)
       if (!doc) continue
-      let near = null
-      if (i === cfiIndex) {
-        try { near = view.resolveCFI(pos.locator).anchor(doc) } catch { /* CFI не ложится на новую разметку */ }
-      }
-      const range = findRange(doc.body || doc.documentElement, needle, near)
-      if (range) {
-        try {
-          return view.getCFI(i, range)
-        } catch (e) {
-          logErr('getCFI for anchor failed', e)
-        }
-      }
+      const cfi = tryDoc(i, doc, needle)
+      if (cfi) return cfi
     }
   }
   return null

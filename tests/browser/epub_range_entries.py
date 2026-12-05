@@ -61,9 +61,11 @@ with sync_playwright() as p:
 
 for name, blob in entries.items():
     assert got[name] == hashlib.sha1(blob).hexdigest(), name
-# Каталог zip — несколько мелких чтений; данные: 2 МБ одним, 9,5 МБ двумя (> 8 МБ);
-# текст сжимается в несколько КБ.
+# Данные: 2 МБ одним запросом, 9,5 МБ двумя (> 8 МБ). Текст сжимается в
+# несколько КБ и приходит вместе со своим заголовком — без отдельного запроса.
 big = [r for r in ranges if r[1] - r[0] + 1 > 65536]
 assert len(big) == 3, ranges
-assert len(ranges) <= 10, ranges
+off = {i.filename: i.header_offset for i in zipfile.ZipFile(io.BytesIO(data)).infolist()}
+assert sum(1 for r in ranges if r[0] <= off['text.xhtml'] + 40 <= r[1]) == 1, ranges
+assert len(ranges) <= 9, ranges
 print(f'epub_range_entries: ok, {len(ranges)} запросов')

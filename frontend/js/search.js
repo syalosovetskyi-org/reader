@@ -79,6 +79,15 @@ async function sectionLabels(book) {
 
 const tick = () => new Promise((r) => setTimeout(r, 0))
 
+// Секции по сети (EPUB по Range) грузятся по одной на запрос: по очереди это
+// круговая задержка на каждую главу, на телефоне десятки секунд на книгу.
+// Держим впереди AHEAD загрузок одновременно; результат всё равно в кэше.
+const AHEAD = 6
+function sectionAhead(book, i) {
+  for (let k = i; k < Math.min(book.sections.length, i + AHEAD); k++) sectionText(book, k)
+  return sectionText(book, i)
+}
+
 // Прогрев кэша, пока человек только открыл панель и печатает.
 let warming = null
 function prewarm() {
@@ -89,7 +98,7 @@ function prewarm() {
     sectionLabels(book).catch((e) => logErr('поиск: оглавление', e))
     for (let i = 0; i < book.sections.length; i++) {
       if (view?.book !== book) return // книгу закрыли — бросаем
-      await sectionText(book, i)
+      await sectionAhead(book, i)
       await tick()
     }
   })().catch((e) => logErr('поиск: прогрев', e))
@@ -124,7 +133,7 @@ async function runSearch(q) {
   let shown = 0
   let lastPaint = 0
   for (let i = 0; i < total; i++) {
-    const entry = await sectionText(book, i)
+    const entry = await sectionAhead(book, i)
     if (seq !== searchSeq) return
     if (entry) {
       for (let t = 0; t < needles.length; t++) {
