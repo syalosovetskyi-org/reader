@@ -32,9 +32,12 @@ import re
 
 import httpx
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field as PField
+from pydantic import BaseModel
+from pydantic import Field as PField
 
-from ..translation_cache import detect_lang, get as _cache_get
+from ..ratelimit import guest_limit
+from ..translation_cache import detect_lang
+from ..translation_cache import get as _cache_get
 from ..translation_cache import key as _key
 from ..translation_cache import put as _cache_put
 
@@ -149,7 +152,7 @@ def _parse_items(raw: str, n: int) -> list[str] | None:
     return [str(x) if x is not None else "" for x in obj]
 
 
-@router.post("/translate")
+@router.post("/translate", dependencies=[guest_limit("translate")])
 async def translate(req: TranslateReq) -> dict:
     """Перевести присланные абзацы. Уже русские возвращаются как есть.
 

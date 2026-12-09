@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from sqlmodel import Session, select
 
+from ..app.auth import acting_owner, as_user
 from ..app.db.models import Monitored, Work, utcnow
 from ..app.services import register_download
 from ..downloaders import chain
@@ -33,15 +34,21 @@ _log = logging.getLogger("reader.monitor")
 
 
 def add_monitor(
-    session: Session, source_url: str, work_id: int | None = None, chapters: int = 0
+    session: Session, source_url: str, work_id: int | None = None, chapters: int = 0,
+    owner: str | None = None,
 ) -> Monitored:
-    """Поставить фик на отслеживание (идемпотентно по source_url)."""
+    """Поставить фик на отслеживание (идемпотентно по (владелец, source_url)).
+
+    owner — чья подписка (по умолчанию пользователь запроса/задания): одна и та
+    же ссылка у двух пользователей — две подписки на их книги (serg/tasks#3615).
+    """
     from ..app import blacklist
 
-    if blacklist.is_blacklisted(session, source_url=source_url):
+    owner = owner or acting_owner()
+    if blacklist.is_blacklisted(session, source_url=source_url, owner=owner):
         return None  # книга в чёрном списке — не возвращаем на отслеживание
     mon = session.exec(
-        select(Monitored).where(Monitored.source_url == source_url)
+        select(Monitored).where(Monitored.source_url == source_url, Monitored.owner == owner)
     ).first()
     if mon:
         if work_id and not mon.work_id:
@@ -50,6 +57,7 @@ def add_monitor(
             _set_seen(mon, chapters, source_url)
     else:
         mon = Monitored(
+            owner=owner,
             source_url=source_url,
             work_id=work_id,
             last_seen_chapters=chapters,
@@ -414,7 +422,9 @@ _AT_WORKERS = 5
 # ~втрое. Поэтому фазы РАЗДЕЛЕНЫ: сперва счёт глав, потом отдельный пул на at_source.
 def _count_chapters_task(task: dict, meta_driver=None) -> int | None:
     try:
-        return _chapter_count(task["url"], task["host"], task["creds"], meta_driver)
+        # Поток прогона без контекста запроса — от имени владельца подписки (#3615).
+        with as_user(task.get("owner")):
+            return _chapter_count(task["url"], task["host"], task["creds"], meta_driver)
     except Exception as e:  # noqa: BLE001 — фон, не валим прогон, но и не молчим (serg/tasks#1537)
         _log.warning("счёт глав %s упал: %s: %s", task["url"], type(e).__name__, e)
         return None
@@ -438,8 +448,12 @@ def _at_task(task: dict) -> tuple[str, int] | None:
     if hit and (time.time() - hit[0]) < _MIRROR_TTL_SEC:
         return hit[1]
     try:
-        res = _check_mirrors(task["our"], task.get("at_creds"))
-    except Exception:  # noqa: BLE001
+        # Поток пула — без контекста запроса: от чьего имени зонд, задаём явно
+        # (учётка AT владельца не должна работать на чужую подписку).
+        with as_user(task.get("owner")):
+            res = _check_mirrors(task["our"], task.get("at_creds"))
+    except Exception as e:  # noqa: BLE001
+        _log.warning("зонд зеркал work=%s: %s: %s", wid, type(e).__name__, e)
         return None  # неудачу НЕ кэшируем: следующий тик попробует снова
     _mirror_cache[wid] = (time.time(), res)
     return res
@@ -483,7 +497,9 @@ def _apply_at_cover(session: Session, work: Work, cover_bytes: bytes | None) -> 
         return
     from ..app import covers as _cov
 
-    p = _cov.save_cover_bytes(cover_bytes, work.sha1)
+    # Свой файл книги, не общий <sha1> (serg/tasks#3615).
+    with as_user(work.owner):
+        p = _cov.save_cover_bytes(cover_bytes, _cov.cover_key(work))
     if p:
         work.cover_path = str(p)
         session.add(work)
@@ -505,15 +521,18 @@ def _download_and_write(
     """
     wid = work_obj.id if work_obj else None
     title = (work_obj.title if work_obj else "") or ""
+    owner = mon.owner
     t0 = time.monotonic()
     _log.info(
         "докачка начата: work=%s «%s» из %s (на источнике %s)",
         wid, title, best_url, best_cur,
     )
     try:
-        out = _download_and_write_impl(
-            session, mon, work_obj, best_url, best_cur, keep_if_worse=keep_if_worse
-        )
+        # Докачка — от имени владельца подписки: его креды, его книга (serg/tasks#3615).
+        with as_user(owner):
+            out = _download_and_write_impl(
+                session, mon, work_obj, best_url, best_cur, keep_if_worse=keep_if_worse
+            )
     except Exception as e:
         _log.warning(
             "докачка не удалась за %.1f с: work=%s «%s» из %s — %s: %s",
@@ -574,6 +593,7 @@ def _download_and_write_impl(
     # snapshot plain data от ORM-объектов до expires
     src_url = mon.source_url
     mon_id = mon.id
+    owner = mon.owner
     title = work_obj.title if work_obj else ""
     author = (work_obj.author if work_obj else "") or ""
     # Снимок дескриптора ДО expires — для сверки идентичности кандидатов-зеркал.
@@ -584,6 +604,7 @@ def _download_and_write_impl(
         "file_path": work_obj.file_path if work_obj else None,
         "file_format": work_obj.file_format if work_obj else None,
     }
+    # Владелец подписки уже в контексте (as_user в _download_and_write).
     creds = store.creds_for_host(session, _host(best_url))
 
     # Закрываем ВСЕ pending-изменения — после этого нет открытой транзакции
@@ -612,7 +633,7 @@ def _download_and_write_impl(
         }
 
     # Быстрая запись (< секунды)
-    work = register_download(res, session)  # внутренний commit
+    work = register_download(res, session)  # внутренний commit; владелец — из as_user
     _apply_at_cover(session, work, cover_bytes)  # session.add(work) если есть обложка
     # Полный fb2-зеркала (searchfloor) не разбит на главы → num_chapters=0, и
     # register_download оставляет старый счётчик. Проставим известное из монитора
@@ -690,7 +711,8 @@ def _download_and_write_impl(
     session.add(mon)
     # Синхронизируем все дубликаты monitored для того же work_id
     for dup in session.exec(
-        select(Monitored).where(Monitored.work_id == work.id, Monitored.id != mon_id)
+        select(Monitored).where(Monitored.work_id == work.id, Monitored.id != mon_id,
+                                Monitored.owner == owner)
     ).all():
         dup.has_update = mon.has_update
         # Счётчик переносится только между источниками ОДНОГО класса: дубли той
@@ -741,11 +763,19 @@ def check_all(
         if not mon.source_url:
             continue
         _w = session.get(Work, mon.work_id) if mon.work_id else None
+        if _w is not None and _w.owner != mon.owner:
+            # Подписка смотрит на книгу другого пользователя — так быть не должно
+            # (add_monitor/register_download работают в пределах владельца).
+            # Не докачиваем: книга ушла бы не тому человеку.
+            _log.warning("подписка %s (%s) указывает на чужую книгу %s (%s) — пропускаю",
+                         mon.id, mon.owner, _w.id, _w.owner)
+            continue
         if _bl.is_blacklisted(
             session,
             source_url=mon.source_url,
             title=(_w.title if _w else ""),
             author=(_w.author if _w else ""),
+            owner=mon.owner,
         ):
             session.delete(mon)
             session.commit()
@@ -757,21 +787,30 @@ def check_all(
         survivors = [(mon, w) for mon, w in survivors if mon.has_update]
 
     # --- ФАЗА 1: read-only сбор (число глав + альтернатива на AT) ---
-    creds_cache: dict[str, tuple[str, str] | None] = {}
+    # Креды — владельца подписки (serg/tasks#3615): ключ кэша (владелец, хост).
+    creds_cache: dict[tuple[str, str], tuple[str, str] | None] = {}
     # Учётка AT нужна ЛЮБОЙ подписке, а не только AT-шной: без неё проба
     # главы объявит непригодным любое 18+ зеркало.
-    at_creds = store.creds_for_host(session, "author.today")
+    at_creds_by: dict[str, tuple[str, str] | None] = {}
     tasks = []
     for mon, _w in survivors:
         host = _host(mon.source_url).lower()
-        if host not in creds_cache:
-            creds_cache[host] = store.creds_for_host(session, host)
+        owner = mon.owner
+        # as_user: креды читаются от имени владельца подписки (store берёт
+        # владельца из контекста).
+        with as_user(owner):
+            if (owner, host) not in creds_cache:
+                creds_cache[(owner, host)] = store.creds_for_host(session, host)
+            if owner not in at_creds_by:
+                at_creds_by[owner] = store.creds_for_host(session, "author.today")
+        at_creds = at_creds_by[owner]
         tasks.append(
             {
                 "mon_id": mon.id,
+                "owner": owner,
                 "url": mon.source_url,
                 "host": host,
-                "creds": creds_cache[host],
+                "creds": creds_cache[(owner, host)],
                 "work_id": mon.work_id,
                 "title": _w.title if _w else "",
                 "author": (_w.author if _w else "") or "",
@@ -1000,8 +1039,14 @@ def check_one(
     from ..app import blacklist as _bl
 
     _w = session.get(Work, work_id)
+    owner = acting_owner()
+    if _w is None or _w.owner != owner:
+        # Нет книги или она чужая — для вызывающего одно и то же (serg/tasks#3615).
+        return {"error": "not_found"}
     mons = session.exec(
-        select(Monitored).where(Monitored.work_id == work_id).order_by(Monitored.id)
+        select(Monitored)
+        .where(Monitored.work_id == work_id, Monitored.owner == owner)
+        .order_by(Monitored.id)
     ).all()
     if not mons:
         return {"error": "not_monitored"}
@@ -1018,11 +1063,14 @@ def check_one(
         source_url=mon.source_url,
         title=(_w.title if _w else ""),
         author=(_w.author if _w else ""),
+        owner=owner,
     ):
         return {"error": "blacklisted"}
 
-    # Читаем creds (быстро) — потом commit, уходим в сеть
-    creds = store.creds_for_host(session, host)
+    # Читаем creds (быстро) — потом commit, уходим в сеть. Креды — владельца книги.
+    with as_user(owner):
+        creds = store.creds_for_host(session, host)
+        at_creds = store.creds_for_host(session, "author.today")
     session.commit()  # закрыли любую pending-txn
 
     # Сеть — без транзакций
@@ -1031,11 +1079,11 @@ def check_one(
     at_info = None
     if _mirror_eligible(host, work_id, _w.title if _w else ""):
         try:
-            at_info = _check_mirrors(
-                _descriptor(_w), store.creds_for_host(session, "author.today")
-            )
-        except Exception:
-            pass
+            with as_user(owner):
+                at_info = _check_mirrors(_descriptor(_w), at_creds)
+        except Exception as e:  # noqa: BLE001 — без зеркал проверяем по своему источнику
+            _log.warning("check_one work=%s: зонд зеркал упал: %s: %s",
+                         work_id, type(e).__name__, e)
 
     best_url = mon.source_url
     best_cur = cur or 0
@@ -1112,11 +1160,12 @@ def reset_fail_counters(session: Session) -> int:
     return n
 
 
-def list_monitored(session: Session) -> list[dict]:
-    """Список отслеживаемого с заголовками работ (для UI), без дубликатов."""
+def list_monitored(session: Session, owner: str | None = None) -> list[dict]:
+    """Подписки пользователя с заголовками работ (для UI), без дубликатов."""
+    owner = owner or acting_owner()
     out = []
     seen: set = set()
-    for mon in session.exec(select(Monitored)).all():
+    for mon in session.exec(select(Monitored).where(Monitored.owner == owner)).all():
         title = ""
         if mon.work_id:
             w = session.get(Work, mon.work_id)

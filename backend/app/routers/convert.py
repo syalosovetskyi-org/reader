@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException
 from sqlmodel import Session
 
 from .. import convert
+from ..auth import owned_work, request_user
 from ..db.models import Work
 from ..db.session import engine
 
@@ -116,20 +117,18 @@ def _status_of(work: Work) -> dict:
 @router.get("/{work_id}/convert")
 def convert_status(work_id: int) -> dict:
     """Состояние EPUB-версии книги: "" | pending | ready | failed."""
+    user = request_user()
     with Session(engine) as s:
-        work = s.get(Work, work_id)
-        if not work:
-            raise HTTPException(404, "книги нет")
+        work = owned_work(s, work_id, user, "книги нет")
         return _status_of(work)
 
 
 @router.post("/{work_id}/convert")
 def start_convert(work_id: int, force: bool = False) -> dict:
     """Запустить конвертацию в EPUB (идемпотентно; force — пересобрать заново)."""
+    user = request_user()
     with Session(engine) as s:
-        work = s.get(Work, work_id)
-        if not work:
-            raise HTTPException(404, "книги нет")
+        work = owned_work(s, work_id, user, "книги нет")
         if not convert.available():
             raise HTTPException(501, "конвертер calibre (ebook-convert) не установлен")
         if not convert.is_convertible(work.file_format):

@@ -74,10 +74,10 @@
         <label class="btn-ghost lib-secondary" for="upload-input">Загрузить файл</label>
         <input id="upload-input" type="file" accept=".epub,.fb2,.pdf,.zip" multiple hidden />
         <button id="web-btn" type="button" class="btn-ghost lib-secondary" title="Собрать книгу из нескольких статей">Из статей</button>
-        <button id="readera-sync" class="btn-ghost lib-main-action" title="Синхронизировать прогресс с ReadEra">⇄ ReadEra</button>
-        <button id="check-updates-main" class="btn-ghost lib-main-action" title="Проверить обновления подписок">↻ Обновления</button>
+        <button data-owner-only id="readera-sync" class="btn-ghost lib-main-action" title="Синхронизировать прогресс с ReadEra">⇄ ReadEra</button>
+        <button data-owner-only id="check-updates-main" class="btn-ghost lib-main-action" title="Проверить обновления подписок">↻ Обновления</button>
         <button id="lib-theme-btn" class="btn-ghost lib-secondary lib-theme-btn" title="Тема">◑</button>
-        <button id="accounts-btn" class="btn-ghost lib-secondary" title="Аккаунты и обновления">Аккаунты</button>
+        <button data-owner-only id="accounts-btn" class="btn-ghost lib-secondary" title="Аккаунты и обновления">Аккаунты</button>
       </div>
     </header>
     <div id="lib-tag-filter" class="tag-filterbar" aria-label="Фильтры библиотеки">

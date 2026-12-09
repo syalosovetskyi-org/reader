@@ -15,6 +15,10 @@ log = logging.getLogger("reader.tagging.store")
 
 
 def visible_work_tags(session: Session, work_id: int) -> list[dict]:
+    """Видимые теги книги. Доступ к книге проверяет вызывающий; связь книга→тег
+    всегда в пределах одного владельца (ensure_vocab/apply_* берут теги владельца
+    книги), поэтому отдельный фильтр по owner здесь не нужен — но и не вредит."""
+    owner = session.exec(select(Work.owner).where(Work.id == work_id)).first()
     return [
         {"id": tag.id, "name": tag.name, "group": tag.group, "source": source}
         for tag, source in session.exec(
@@ -24,19 +28,31 @@ def visible_work_tags(session: Session, work_id: int) -> list[dict]:
                 WorkTag.work_id == work_id,
                 WorkTag.removed.is_(False),
                 Tag.state == "active",
+                Tag.owner == (owner or ""),
             )
             .order_by(Tag.id)
         ).all()
     ]
 
 
-def sync_vocab(session: Session) -> None:
-    existing = {tag.name: tag for tag in session.exec(select(Tag)).all()}
+_vocab_ready: set[str] = set()
+
+
+def sync_vocab(session: Session, owner: str | None = None) -> None:
+    """Словарь VOCAB для пользователя `owner` (у каждого свой набор тегов);
+    по умолчанию — пользователь запроса/задания."""
+    if not owner:
+        from ..auth import acting_owner
+
+        owner = acting_owner()
+    existing = {
+        tag.name: tag for tag in session.exec(select(Tag).where(Tag.owner == owner)).all()
+    }
     for group, entries in VOCAB.items():
         for name, aliases in entries.items():
             tag = existing.get(name)
             if tag is None:
-                tag = Tag(name=name, group=group)
+                tag = Tag(name=name, group=group, owner=owner)
             tag.group = group
             # Синонимы одобренных merge должны переживать перезапуск приложения.
             tag.synonyms = json.dumps(
@@ -47,15 +63,33 @@ def sync_vocab(session: Session) -> None:
             tag.merged_into = None
             session.add(tag)
     session.flush()
+    _vocab_ready.add(owner)
+
+
+def ensure_vocab(session: Session, owner: str) -> None:
+    """Завести словарь пользователю при первой нужде (новый пользователь).
+
+    В пределах процесса — один раз на владельца; сам sync_vocab идемпотентен.
+    """
+    if owner in _vocab_ready:
+        return
+    has = session.exec(select(Tag.id).where(Tag.owner == owner).limit(1)).first()
+    if has is not None:
+        _vocab_ready.add(owner)
+        return
+    sync_vocab(session, owner)
 
 
 def apply_meta_tags(session: Session, work: Work) -> None:
     result = tag_from_metadata(work)
     session.add(work)
     session.flush()  # новой книге нужен id до записи WorkTag
+    ensure_vocab(session, work.owner)
     tags = {
         (tag.group, tag.name): tag.id
-        for tag in session.exec(select(Tag).where(Tag.state == "active")).all()
+        for tag in session.exec(
+            select(Tag).where(Tag.state == "active", Tag.owner == work.owner)
+        ).all()
     }
     wanted = {tags[key] for key in result.tags}
     existing = {

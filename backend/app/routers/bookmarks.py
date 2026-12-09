@@ -2,15 +2,17 @@
 
 В отличие от Progress (одна строка на work_id), закладок может быть много.
 Хранят ratio (сортировка/совместимость) + точный locator для перехода и
-необязательную подпись. Авторизацию гейтит nginx (auth_request → vps-sso),
-как и у остальных роутеров — здесь её нет намеренно.
+необязательную подпись. Вход гейтит nginx (vps-sso);
+кто вошёл — заголовок X-Reader-User, и закладки/подсветки доступны только через
+книги этого пользователя (serg/tasks#3615).
 """
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
+from ..auth import owned_work, request_user
 from ..db.models import Bookmark, Work
 from ..db.session import get_session
 
@@ -24,7 +26,14 @@ class BookmarkIn(BaseModel):
 
 
 @router.get("/{work_id}")
-def list_bookmarks(work_id: int, session: Session = Depends(get_session)) -> list[Bookmark]:
+def list_bookmarks(
+    work_id: int, session: Session = Depends(get_session)
+) -> list[Bookmark]:
+    # Нет книги или книга чужая — пустой список, как раньше для несуществующей:
+    # ответ одинаков, существование чужой книги не раскрывается (serg/tasks#3615).
+    user = request_user()
+    if session.exec(select(Work.id).where(Work.id == work_id, Work.owner == user)).first() is None:
+        return []
     rows = session.exec(
         select(Bookmark).where(Bookmark.work_id == work_id).order_by(Bookmark.ratio)
     ).all()
@@ -37,8 +46,8 @@ def add_bookmark(
     body: BookmarkIn,
     session: Session = Depends(get_session),
 ) -> Bookmark:
-    if not session.get(Work, work_id):
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    owned_work(session, work_id, user)
     bm = Bookmark(work_id=work_id, ratio=body.ratio, locator=body.locator, label=body.label)
     session.add(bm)
     session.commit()
@@ -47,8 +56,16 @@ def add_bookmark(
 
 
 @router.delete("/id/{bookmark_id}")
-def delete_bookmark(bookmark_id: int, session: Session = Depends(get_session)) -> dict:
+def delete_bookmark(
+    bookmark_id: int, session: Session = Depends(get_session)
+) -> dict:
+    user = request_user()
     bm = session.get(Bookmark, bookmark_id)
+    # Чужая и несуществующая отвечают одинаково — 404 (serg/tasks#3615): по
+    # ответу нельзя отличить «нет такой» от «есть у другого пользователя».
+    owner = session.exec(select(Work.owner).where(Work.id == bm.work_id)).first() if bm else None
+    if bm is None or owner != user:
+        raise HTTPException(404, "not found")
     if bm:
         session.delete(bm)
         session.commit()

@@ -28,23 +28,34 @@ def _host(url: str) -> str:
     return urlparse(url).hostname or ""
 
 
-def do_ingest(q: str, session: Session, job_id: str | None = None) -> Work:
+def do_ingest(
+    q: str, session: Session, job_id: str | None = None, owner: str | None = None
+) -> Work:
     """Скачать, зарегистрировать и поставить на отслеживание.
 
     job_id — фоновое задание: его статус done уходит ТЕМ ЖЕ commit, что и
     регистрация книги. Иначе убийство процесса в окне «книга записана, задание
     ещё running» стоило бы повторного многоминутного скачивания после рестарта.
+
+    owner — в чью библиотеку (по умолчанию пользователь запроса/задания).
     """
+    from .auth import acting_owner, as_user
+
+    owner = owner or acting_owner()
     t0 = time.monotonic()
     shown = mask(q)
     log.info("скачивание начато: %s%s", shown, f" (задание {job_id})" if job_id else "")
     try:
         # Подставить креды аккаунта для домена (если есть) — для закрытого/18+.
-        creds = store.creds_for_host(session, _host(q)) if chain.is_url(q) else None
+        # Креды — только свои: учётка Сержа не используется для книг папы
+        # (store берёт владельца из контекста, см. as_user ниже).
+        with as_user(owner):
+            creds = store.creds_for_host(session, _host(q)) if chain.is_url(q) else None
         # Закрыть транзакцию ДО сети: иначе соединение с общим Postgres висит
         # «idle in transaction» всё скачивание (у «Червя» — около 7 минут).
         session.commit()
-        result = chain.fetch(q, creds=creds)
+        with as_user(owner):
+            result = chain.fetch(q, creds=creds)
         if job_id:
             job = session.get(IngestJob, job_id)
             if job is not None:
@@ -58,7 +69,8 @@ def do_ingest(q: str, session: Session, job_id: str | None = None) -> Work:
                 job.source_host = _host(result.source_url or q)
                 session.add(job)  # уйдёт commit'ом регистрации книги
         progress.report(stage="регистрация в библиотеке")
-        work = register_download(result, session)
+        with as_user(owner):
+            work = register_download(result, session)
         if job_id:
             job = session.get(IngestJob, job_id)
             if job is not None:
@@ -74,7 +86,8 @@ def do_ingest(q: str, session: Session, job_id: str | None = None) -> Work:
         # файла в «версионных» единицах и требовала лишней перекачки.
         if work.source_url:
             metric = (result.extra or {}).get("update_metric") or work.chapters_count
-            monitor.add_monitor(session, work.source_url, work.id, metric)
+            with as_user(owner):
+                monitor.add_monitor(session, work.source_url, work.id, metric)
     except Exception as e:
         log.warning(
             "скачивание не удалось за %.1f с: %s — %s: %s",
@@ -89,6 +102,7 @@ def do_ingest(q: str, session: Session, job_id: str | None = None) -> Work:
 
 
 def run_ingest_job(job_id: str, query: str) -> None:
+    """Выполнить задание очереди; владелец — из as_user() воркера (ingestjob)."""
     with progress.activate(job_id), Session(engine) as session:
         progress.report(stage="поиск источника")
         do_ingest(query, session, job_id=job_id)

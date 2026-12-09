@@ -13,7 +13,8 @@ from .db.session import engine
 log = logging.getLogger("reader.ingest")
 
 
-def create(filename: str) -> dict:
+def create(filename: str, owner: str | None = None) -> dict:
+    """Завести задание загрузки; owner — кто загружает (панель видна только ему)."""
     t = ingestjob.now()
     with Session(engine) as session:
         # Незаконченный multipart мог вообще не попасть в обработчик (обрыв связи).
@@ -27,6 +28,7 @@ def create(filename: str) -> dict:
             session.add(stale)
         job_id = uuid.uuid4().hex
         row = IngestJob(
+            owner=owner or "",
             id=job_id, kind="upload", query=f"upload:{job_id}:{filename[:400]}",
             title=filename[:500], status="running", max_attempts=1, attempts=1,
             created_at=t, updated_at=t, started_at=t, heartbeat_at=t,
@@ -39,9 +41,20 @@ def create(filename: str) -> dict:
         return ingestjob._public(row)
 
 
-def update(job_id: str, stage: str, *, works=None, error=None) -> None:
+def check_owner(job_id: str, owner: str) -> None:
+    """Чужое задание загрузки — как несуществующее (404)."""
     with Session(engine) as session:
         row = session.get(IngestJob, job_id)
+        if row is None or row.kind != "upload" or row.owner != owner:
+            raise HTTPException(404, "задание загрузки не найдено")
+
+
+def update(job_id: str, stage: str, *, works=None, error=None, owner: str | None = None) -> None:
+    """owner задан (запрос пользователя) — чужое задание не трогаем: 404."""
+    with Session(engine) as session:
+        row = session.get(IngestJob, job_id)
+        if row is not None and owner is not None and row.owner != owner:
+            raise HTTPException(404, "задание загрузки не найдено")
         if row is None or row.kind != "upload" or row.status != "running":
             raise HTTPException(409, "задание загрузки уже завершено или не найдено")
         row.progress_stage = stage

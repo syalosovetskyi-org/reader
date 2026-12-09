@@ -60,19 +60,21 @@ def _collapse_group(
 def dedup_monitored(session: Session) -> dict:
     """Свести дубли Monitored к одной записи на work_id / source_url и снять
     ложные has_update. Возвращает {'removed': N, 'flags_fixed': M}."""
-    by_work: dict[int, list[Monitored]] = {}
-    orphans: dict[str, list[Monitored]] = {}
+    # Группы — в пределах владельца (serg/tasks#3615): одинаковые подписки двух
+    # пользователей — не дубли, а две подписки.
+    by_work: dict[tuple[str, int], list[Monitored]] = {}
+    orphans: dict[tuple[str, str], list[Monitored]] = {}
     for m in session.exec(select(Monitored)).all():
         if m.work_id:
-            by_work.setdefault(m.work_id, []).append(m)
+            by_work.setdefault((m.owner, m.work_id), []).append(m)
         else:
-            orphans.setdefault((m.source_url or "").strip(), []).append(m)
+            orphans.setdefault((m.owner, (m.source_url or "").strip()), []).append(m)
 
     removed = 0
     flags_fixed = 0
 
     # Дубли с известным work_id — сливаем и нормализуем флаг по реальным главам.
-    for wid, group in by_work.items():
+    for (_owner, wid), group in by_work.items():
         work = session.get(Work, wid)
         keep = _collapse_group(session, group, work.source_url if work else "")
         removed += len(group) - 1

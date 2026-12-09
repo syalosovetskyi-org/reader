@@ -22,6 +22,9 @@ def utcnow() -> datetime:
 class Work(SQLModel, table=True):
     """Произведение (фанфик/книга), известное читалке."""
 
+    # Владелец (email из X-Reader-User, serg/tasks#3615). Пусто при создании —
+    # заполняет before_insert из пользователя запроса/задания (auth.acting_owner).
+    owner: str = Field(default="", index=True)
     id: Optional[int] = Field(default=None, primary_key=True)
     title: str = ""
     author: str = ""
@@ -108,10 +111,16 @@ class Tag(SQLModel, table=True):
 
     __table_args__ = (
         CheckConstraint("state IN ('active', 'proposed', 'rejected', 'merged')"),
+        # Словарь у каждого пользователя свой: имя уникально в паре с владельцем
+        # (раньше — глобально, UNIQUE(name); миграция — db/session.py).
+        Index("ux_tag_owner_name", "owner", "name", unique=True),
     )
 
     id: int | None = Field(default=None, primary_key=True)
-    name: str = Field(unique=True)
+    # Владелец (email из X-Reader-User, serg/tasks#3615). Пусто при создании —
+    # заполняет before_insert из пользователя запроса/задания (auth.acting_owner).
+    owner: str = Field(default="", index=True)
+    name: str
     group: str
     synonyms: str = "[]"  # JSON-список
     state: str = "active"
@@ -143,6 +152,9 @@ class EditionGroup(SQLModel, table=True):
 
     __tablename__ = "edition_group"
 
+    # Владелец (email из X-Reader-User, serg/tasks#3615). Пусто при создании —
+    # заполняет before_insert из пользователя запроса/задания (auth.acting_owner).
+    owner: str = Field(default="", index=True)
     id: Optional[int] = Field(default=None, primary_key=True)
     sync: bool = True
     created_at: datetime = Field(default_factory=utcnow)
@@ -274,6 +286,9 @@ class ChapterMeta(SQLModel, table=True):
 class Account(SQLModel, table=True):
     """Аккаунт пользователя на сайте-источнике (этап 4). Секрет зашифрован Fernet."""
 
+    # Владелец (email из X-Reader-User, serg/tasks#3615). Пусто при создании —
+    # заполняет before_insert из пользователя запроса/задания (auth.acting_owner).
+    owner: str = Field(default="", index=True)
     id: Optional[int] = Field(default=None, primary_key=True)
     site: str = Field(index=True)
     username: str = ""
@@ -286,6 +301,9 @@ class Account(SQLModel, table=True):
 class Monitored(SQLModel, table=True):
     """Отслеживаемое произведение/подписка (этап 4)."""
 
+    # Владелец (email из X-Reader-User, serg/tasks#3615). Пусто при создании —
+    # заполняет before_insert из пользователя запроса/задания (auth.acting_owner).
+    owner: str = Field(default="", index=True)
     id: Optional[int] = Field(default=None, primary_key=True)
     account_id: Optional[int] = Field(
         default=None, foreign_key="account.id", index=True
@@ -318,6 +336,9 @@ class Monitored(SQLModel, table=True):
 class SyncState(SQLModel, table=True):
     """Произвольные ключ-значение для состояния sync (этап 3)."""
 
+    # Владелец (email из X-Reader-User, serg/tasks#3615). Пусто при создании —
+    # заполняет before_insert из пользователя запроса/задания (auth.acting_owner).
+    owner: str = Field(default="", index=True)
     key: str = Field(primary_key=True)
     value: str = ""
     updated_at: datetime = Field(default_factory=utcnow)
@@ -326,6 +347,9 @@ class SyncState(SQLModel, table=True):
 class Blacklist(SQLModel, table=True):
     """Удалённые «крестиком» книги: не показывать в библиотеке и не докачивать."""
 
+    # Владелец (email из X-Reader-User, serg/tasks#3615). Пусто при создании —
+    # заполняет before_insert из пользователя запроса/задания (auth.acting_owner).
+    owner: str = Field(default="", index=True)
     id: Optional[int] = Field(default=None, primary_key=True)
     title_norm: str = Field(default="", index=True)
     author_norm: str = Field(default="", index=True)
@@ -398,8 +422,11 @@ class IngestJob(SQLModel, table=True):
     __table_args__ = (
         # Одно активное задание на один запрос: повторный POST (двойной тап,
         # перезагрузка страницы) не должен ставить то же скачивание второй раз.
+        # Тот же запрос двух РАЗНЫХ пользователей — два задания: книга ляжет
+        # каждому в свою библиотеку (serg/tasks#3615).
         Index(
-            "ux_ingest_job_active_query",
+            "ux_ingest_job_active_owner_query",
+            "owner",
             "query",
             unique=True,
             postgresql_where=text("status IN ('queued', 'running')"),
@@ -407,6 +434,9 @@ class IngestJob(SQLModel, table=True):
         ),
     )
 
+    # Владелец (email из X-Reader-User, serg/tasks#3615). Пусто при создании —
+    # заполняет before_insert из пользователя запроса/задания (auth.acting_owner).
+    owner: str = Field(default="", index=True)
     id: str = Field(default_factory=lambda: uuid.uuid4().hex, primary_key=True, max_length=64)
     kind: str = "ingest"
     query: str = ""
@@ -437,3 +467,37 @@ class IngestJob(SQLModel, table=True):
     progress_total: Optional[int] = None
     progress_unit: str = ""
     progress_stage: str = ""
+
+
+# --- Владелец строки по умолчанию (serg/tasks#3615) ---
+# Таблицы с собственной колонкой owner. Дочерние таблицы с work_id (Progress,
+# PositionHistory, ChapterMeta, Bookmark, Highlight, WorkTag) принадлежат
+# владельцу книги и своей колонки не имеют.
+OWNED_MODELS = (Work, Tag, EditionGroup, Account, Monitored, SyncState, Blacklist, IngestJob)
+
+
+def _fill_owner(_mapper, _connection, target) -> None:  # noqa: ANN001
+    """Строка без явного owner получает пользователя запроса/задания.
+
+    Явная передача owner в конструктор всегда главнее. Без пользователя
+    auth.acting_owner() пишет warning и берёт владельца библиотеки — так путь,
+    который забыли обернуть в as_user(), виден в журнале, а не молча
+    раскладывает книги кому попало.
+    """
+    if not (getattr(target, "owner", "") or "").strip():
+        from ..auth import acting_owner
+
+        target.owner = acting_owner()
+    else:
+        target.owner = target.owner.strip().lower()
+
+
+def _register_owner_defaults() -> None:
+    from sqlalchemy import event
+
+    for model in OWNED_MODELS:
+        if not event.contains(model, "before_insert", _fill_owner):
+            event.listen(model, "before_insert", _fill_owner)
+
+
+_register_owner_defaults()

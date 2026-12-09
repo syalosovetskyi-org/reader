@@ -15,15 +15,26 @@ from sqlmodel import Session, select
 
 from ...calibre import client as calibre
 from ...calibre import sync as calibre_sync
+from ..auth import calibre_allowed, request_user, require_calibre, require_owner
 from ..db.models import Work, utcnow
 from ..db.session import get_session
 
 router = APIRouter(prefix="/api/calibre", tags=["calibre"])
 
 
+# Каталог, обложки и импорт — только тем, кому открыт Calibre владельца
+# (auth.calibre_allowed: владелец + READER_CALIBRE_USERS), остальным 403.
+_CALIBRE = [Depends(require_calibre)]
+
+
 @router.get("/status")
 def status() -> dict:
+    """Доступен ли Calibre ЭТОМУ пользователю. Подробности (настроен ли, режим) —
+    только тем, кому он открыт: остальным незачем знать об устройстве библиотеки."""
+    if not calibre_allowed(request_user()):
+        return {"available": False}
     return {
+        "available": True,
         "configured": calibre.is_configured(),
         "mode": "http" if calibre.http_mode() else "local",
     }
@@ -35,7 +46,7 @@ def status() -> dict:
 _LIST_FIELDS = ("calibre_id", "title", "authors", "has_cover", "updated")
 
 
-@router.get("/books")
+@router.get("/books", dependencies=_CALIBRE)
 def books() -> list[dict]:
     """Список книг Calibre (OPDS в боевом режиме, metadata.db — локально)."""
     return [
@@ -43,7 +54,7 @@ def books() -> list[dict]:
     ]
 
 
-@router.get("/{calibre_id}/cover")
+@router.get("/{calibre_id}/cover", dependencies=_CALIBRE)
 def calibre_cover(calibre_id: int):
     """Обложка книги Calibre. HTTP — проксируем /opds/cover; локально — cover.jpg."""
     if calibre.http_mode():
@@ -70,11 +81,17 @@ def calibre_cover(calibre_id: int):
     return FileResponse(cover, media_type="image/jpeg")
 
 
-@router.post("/import/{calibre_id}")
-def import_book(calibre_id: int, session: Session = Depends(get_session)) -> Work:
+@router.post("/import/{calibre_id}", dependencies=_CALIBRE)
+def import_book(
+    calibre_id: int, session: Session = Depends(get_session)
+) -> Work:
     """Завести книгу Calibre в читалку как ССЫЛКУ (без копии файла). Файл придёт
-    по требованию при открытии. Идемпотентно по calibre_id."""
-    existing = session.exec(select(Work).where(Work.calibre_id == calibre_id)).first()
+    по требованию при открытии. Идемпотентно по (пользователь, calibre_id):
+    книга ложится в библиотеку импортировавшего (serg/tasks#3615)."""
+    user = request_user()
+    existing = session.exec(
+        select(Work).where(Work.calibre_id == calibre_id, Work.owner == user)
+    ).first()
     if existing:
         return existing
 
@@ -96,6 +113,7 @@ def import_book(calibre_id: int, session: Session = Depends(get_session)) -> Wor
     import json
 
     work = Work(
+        owner=user,
         title=meta.get("title", ""),
         author=meta.get("authors", ""),
         site="calibre",
@@ -115,13 +133,14 @@ def import_book(calibre_id: int, session: Session = Depends(get_session)) -> Wor
     return work
 
 
-@router.post("/sync")
+# Синк всего каталога и миграция копий — в библиотеку владельца, только ему.
+@router.post("/sync", dependencies=[Depends(require_owner)])
 def sync(session: Session = Depends(get_session)) -> dict:
     """Пере-синк всего каталога Calibre в Work-ссылки (upsert по calibre_id)."""
     return calibre_sync.sync_catalog(session)
 
 
-@router.post("/migrate")
+@router.post("/migrate", dependencies=[Depends(require_owner)])
 def migrate(dry_run: bool = True, session: Session = Depends(get_session)) -> dict:
     """Перевести уже загруженные локальные копии на ссылки Calibre (dedup).
     dry_run=1 — только отчёт, ничего не меняет."""

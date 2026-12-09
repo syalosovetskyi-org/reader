@@ -11,6 +11,7 @@ from ...downloaders import chain
 from ...downloaders.base import DownloaderError
 from ...downloaders.redirect_guard import UrlBlocked, check_url
 from .. import ingest_service, ingestjob, webjob
+from ..auth import request_user
 from ..db.session import get_session
 
 log = logging.getLogger("reader.ingest_router")
@@ -30,7 +31,7 @@ class IngestIn(BaseModel):
 
 @router.post("", response_model=None)
 def ingest(
-    body: IngestIn, response: Response, session: Session = Depends(get_session)
+    body: IngestIn, response: Response, session: Session = Depends(get_session),
 ):
     """Скачать произведение по ссылке и зарегистрировать в библиотеке.
 
@@ -38,6 +39,7 @@ def ingest(
     очередь переживает рестарт сервиса (serg/tasks#892). Синхронный режим
     FastAPI выполнит в threadpool — прежний контракт для внешних клиентов.
     """
+    user = request_user()
     q = (body.query or "").strip()
     if not q:
         raise HTTPException(400, "пустой запрос")
@@ -49,27 +51,29 @@ def ingest(
             raise HTTPException(400, f"запрещённый адрес: {e.reason}") from e
     if body.background:
         try:
-            snap = ingestjob.enqueue(q)
+            snap = ingestjob.enqueue(q)  # владелец — пользователь запроса (contextvar)
         except ingestjob.QueueFull as e:
             raise HTTPException(429, str(e)) from e
         response.status_code = 202
         return snap
     try:
-        return ingest_service.do_ingest(q, session)
+        return ingest_service.do_ingest(q, session, owner=user)
     except DownloaderError as e:
         raise HTTPException(422, str(e)) from e
 
 
 @router.get("/jobs")
 def ingest_jobs(limit: int = 20) -> dict:
-    """Панель «Скачивания»: активные задания и завершённые за сутки."""
-    return ingestjob.list_jobs(limit=limit)
+    """Панель «Скачивания»: активные задания и завершённые за сутки — свои."""
+    user = request_user()
+    return ingestjob.list_jobs(limit=limit, owner=user)
 
 
 @router.get("/jobs/{job_id}")
 def ingest_job(job_id: str) -> dict:
     """Статус фонового добавления: queued | running | done | error."""
-    st = ingestjob.get(job_id)
+    user = request_user()
+    st = ingestjob.get(job_id, owner=user)
     if st is None:
         raise HTTPException(
             404, "задание не найдено — возможно, оно старше недели и уже удалено"
@@ -99,6 +103,7 @@ def ingest_web(body: WebIn) -> dict:
     Работа идёт в фоне (десятки страниц с картинками не укладываются в
     nginx proxy_read_timeout) — статус забирать поллингом GET /api/ingest/web/status.
     """
+    user = request_user()
     urls = [u.strip() for u in (body.urls or []) if (u or "").strip()]
     if not urls:
         raise HTTPException(400, "не передано ни одной ссылки")
@@ -111,7 +116,7 @@ def ingest_web(body: WebIn) -> dict:
         except UrlBlocked as e:
             log.warning("POST /api/ingest/web: отклонён адрес %s: %s", u, e)
             raise HTTPException(400, f"запрещённый адрес: {e.reason}") from e
-    return webjob.start_build(urls, title=body.title, author=body.author)
+    return webjob.start_build(urls, title=body.title, author=body.author, owner=user)
 
 
 @router.post("/web/auto")
@@ -121,6 +126,7 @@ def ingest_web_auto(body: DiscoverIn) -> dict:
     Точка для «кинул ссылку и забыл» (скилл Алисы, шэр с телефона). Прогресс —
     там же, GET /api/ingest/web/status (stage: discover → download).
     """
+    user = request_user()
     url = (body.url or "").strip()
     if not chain.is_url(url):
         raise HTTPException(400, "нужна http(s)-ссылка")
@@ -129,12 +135,13 @@ def ingest_web_auto(body: DiscoverIn) -> dict:
     except UrlBlocked as e:
         log.warning("POST /api/ingest/web/auto: отклонён адрес %s: %s", url, e)
         raise HTTPException(400, f"запрещённый адрес: {e.reason}") from e
-    return webjob.start_auto(url, title=body.title, author=body.author)
+    return webjob.start_auto(url, title=body.title, author=body.author, owner=user)
 
 
 @router.post("/web/discover")
 def ingest_web_discover(body: DiscoverIn) -> dict:
     """Найти остальные части серии по ссылке на одну из них (в фоне)."""
+    user = request_user()
     url = (body.url or "").strip()
     if not chain.is_url(url):
         raise HTTPException(400, "нужна http(s)-ссылка")
@@ -143,13 +150,14 @@ def ingest_web_discover(body: DiscoverIn) -> dict:
     except UrlBlocked as e:
         log.warning("POST /api/ingest/web/discover: отклонён адрес %s: %s", url, e)
         raise HTTPException(400, f"запрещённый адрес: {e.reason}") from e
-    return webjob.start_discover(url)
+    return webjob.start_discover(url, owner=user)
 
 
 @router.get("/web/status")
 def ingest_web_status() -> dict:
-    """Статус фоновой задачи: idle | running | done | error (+progress/result)."""
-    return webjob.state()
+    """Статус своей фоновой задачи: idle | running | done | error (+progress/result)."""
+    user = request_user()
+    return webjob.state(user)
 
 
 def _host(url: str) -> str:

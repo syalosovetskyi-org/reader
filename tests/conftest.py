@@ -18,6 +18,12 @@ os.environ["READER_DB_PATH"] = os.path.join(_tmp, "reader.db")
 # Тесты — только на временном SQLite: снимаем боевой READER_DB_URL (Postgres),
 # иначе тесты писали бы в прод-БД mesh-postgres.
 os.environ.pop("READER_DB_URL", None)
+# Пользователи (serg/tasks#3615): владелец библиотеки и пользователь «по
+# умолчанию» для запросов без X-Reader-User — тот же владелец, чтобы прежние
+# тесты (один пользователь) работали как раньше. Тесты разделения данных
+# (test_multiuser.py) передают заголовок явно и снимают READER_DEV_USER.
+os.environ["READER_OWNER_EMAIL"] = "owner@test.local"
+os.environ["READER_DEV_USER"] = "owner@test.local"
 
 import pytest  # noqa: E402
 from sqlalchemy import event

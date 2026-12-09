@@ -1,17 +1,21 @@
 """Роутер синхронизации с ReadEra: статус, sync, импорт/экспорт, ручная загрузка .bak."""
 from __future__ import annotations
 
-import anyio
 import tempfile
 from pathlib import Path
 
+import anyio
 from fastapi import APIRouter, Depends, File, UploadFile
 from sqlmodel import Session
 
 from ...readera import gdrive, sync
+from ..auth import require_owner
 from ..db.session import get_session
 
-router = APIRouter(prefix="/api/readera", tags=["readera"])
+# ReadEra — телефон и Google Drive владельца: весь раздел только ему (serg/tasks#3615).
+router = APIRouter(
+    prefix="/api/readera", tags=["readera"], dependencies=[Depends(require_owner)]
+)
 
 
 @router.get("/status")

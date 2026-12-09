@@ -232,8 +232,10 @@ def _is_authed(cookies: dict | None) -> bool:
 
 def _login_full() -> dict | None:
     """Полный вход: пароль, при запросе кода — код из почты. Куки в БД. None — не вышло."""
+    from ..app.auth import owner_email
+
     with Session(engine) as s:
-        creds = store.creds_for_host(s, "author.today")
+        creds = store.creds_for_host(s, "author.today", owner=owner_email())
     if not creds:
         log.warning("at_auto: учётки author.today нет в БД — вход невозможен")
         return None
@@ -283,7 +285,7 @@ def _login_full() -> dict | None:
                 return None
         cookies = dict(c.cookies)
     with Session(engine) as s:
-        store.set_cookies(s, _SITE, cookies)
+        store.set_cookies(s, _SITE, cookies, owner=owner_email())
     log.info("at_auto: вход в author.today выполнен, куки сохранены")
     return cookies
 
@@ -293,7 +295,16 @@ def session_cookies(*, force: bool = False) -> dict | None:
 
     Возвращает None, если войти не удалось: вызывающий тогда работает анонимом,
     как раньше (бесплатные книги качаются и без входа).
+
+    Сессия — учётки ВЛАДЕЛЬЦА (почта с кодами — его). Скачивание от имени
+    другого пользователя (serg/tasks#3615) получает None и идёт анонимом:
+    покупки и 18+ доступ Сержа чужим книгам не отдаются.
     """
+    from ..app.auth import acting_owner, is_owner, owner_email
+
+    if not is_owner(acting_owner()):
+        log.info("at_auto: скачивание не от владельца — author.today анонимно")
+        return None
     with _lock:
         now = time.time()
         if not force and _cache["cookies"] and now - _cache["verified_at"] < _TTL:
@@ -301,7 +312,7 @@ def session_cookies(*, force: bool = False) -> dict | None:
 
         if not force:
             with Session(engine) as s:
-                saved = store.get_cookies(s, _SITE)
+                saved = store.get_cookies(s, _SITE, owner=owner_email())
             if saved and _is_authed(saved):
                 _cache.update(cookies=saved, verified_at=now)
                 return saved

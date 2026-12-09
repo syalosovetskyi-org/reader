@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from .. import editions as ed
+from ..auth import owned_work, request_user
 from ..bookmeta import norm_lang
 from ..db.models import EditionGroup, Progress, Work
 from ..db.session import get_session
@@ -25,19 +26,20 @@ log = logging.getLogger("reader.editions")
 router = APIRouter(prefix="/api/editions", tags=["editions"])
 
 
-def _work(session: Session, work_id: int) -> Work:
-    w = session.get(Work, work_id)
-    if not w:
-        raise HTTPException(404, "work not found")
-    return w
+def _work(session: Session, work_id: int, user: str) -> Work:
+    """Книга пользователя, иначе 404 (serg/tasks#3615)."""
+    return owned_work(session, work_id, user)
 
 
-def members(session: Session, group_id: int | None) -> list[Work]:
+def members(session: Session, group_id: int | None, owner: str | None = None) -> list[Work]:
+    """Издания группы. owner — только книги этого пользователя: группа и так
+    связывает лишь книги одного владельца, фильтр — страховка от чужой строки."""
     if not group_id:
         return []
-    return list(session.exec(
-        select(Work).where(Work.edition_group_id == group_id).order_by(Work.id)
-    ).all())
+    q = select(Work).where(Work.edition_group_id == group_id)
+    if owner is not None:
+        q = q.where(Work.owner == owner)
+    return list(session.exec(q.order_by(Work.id)).all())
 
 
 def _progress_of(session: Session, ids: list[int]) -> dict[int, Progress]:
@@ -101,7 +103,7 @@ def _edition_row(w: Work, prog: Progress | None, current_id: int) -> dict:
 
 
 def editions_payload(session: Session, work: Work) -> dict:
-    eds = members(session, work.edition_group_id) or [work]
+    eds = members(session, work.edition_group_id, work.owner) or [work]
     changed = False
     for w in eds:
         before = w.language
@@ -122,11 +124,16 @@ def editions_payload(session: Session, work: Work) -> dict:
 
 
 @router.get("/progress")
-def group_progress(session: Session = Depends(get_session)) -> dict[int, float]:
+def group_progress(
+    session: Session = Depends(get_session)
+) -> dict[int, float]:
     """Доля для карточек библиотеки: у издания из группы — по последнему
     прочитанному изданию группы (решение Сержа: прогресс карточки — по
-    последнему открытому изданию)."""
-    works = session.exec(select(Work).where(Work.edition_group_id.is_not(None))).all()
+    последнему открытому изданию). Только книги пользователя."""
+    user = request_user()
+    works = session.exec(
+        select(Work).where(Work.edition_group_id.is_not(None), Work.owner == user)
+    ).all()
     groups: dict[int, list[Work]] = {}
     for w in works:
         groups.setdefault(int(w.edition_group_id), []).append(w)
@@ -146,9 +153,12 @@ def group_progress(session: Session = Depends(get_session)) -> dict[int, float]:
 
 
 @router.get("/{work_id}")
-def list_editions(work_id: int, session: Session = Depends(get_session)) -> dict:
+def list_editions(
+    work_id: int, session: Session = Depends(get_session)
+) -> dict:
     """Издания группы книги с прогрессом каждого (без группы — одна книга)."""
-    return editions_payload(session, _work(session, work_id))
+    user = request_user()
+    return editions_payload(session, _work(session, work_id, user))
 
 
 class LinkIn(BaseModel):
@@ -156,10 +166,14 @@ class LinkIn(BaseModel):
 
 
 @router.post("/{work_id}/link")
-def link(work_id: int, body: LinkIn, session: Session = Depends(get_session)) -> dict:
-    """Связать книгу с другим изданием. Обе остаются отдельными книгами."""
-    a = _work(session, work_id)
-    b = _work(session, body.other_id)
+def link(
+    work_id: int, body: LinkIn, session: Session = Depends(get_session),
+) -> dict:
+    """Связать книгу с другим изданием. Обе остаются отдельными книгами.
+    Обе — книги пользователя: чужая отвечает 404."""
+    user = request_user()
+    a = _work(session, work_id, user)
+    b = _work(session, body.other_id, user)
     if a.id == b.id:
         raise HTTPException(400, "книгу нельзя связать с самой собой")
     ga, gb = a.edition_group_id, b.edition_group_id
@@ -167,7 +181,7 @@ def link(work_id: int, body: LinkIn, session: Session = Depends(get_session)) ->
         return editions_payload(session, a)
     if ga and gb:
         # Две группы — сливаем ГРУППЫ (книги не трогаем): b-шная уходит в a-шную.
-        for w in members(session, gb):
+        for w in members(session, gb, user):
             w.edition_group_id = ga
             session.add(w)
         session.flush()
@@ -177,7 +191,7 @@ def link(work_id: int, body: LinkIn, session: Session = Depends(get_session)) ->
     else:
         gid = ga or gb
         if not gid:
-            grp = EditionGroup(sync=True)
+            grp = EditionGroup(sync=True, owner=user)
             session.add(grp)
             session.flush()
             gid = grp.id
@@ -192,9 +206,12 @@ def link(work_id: int, body: LinkIn, session: Session = Depends(get_session)) ->
 
 
 @router.delete("/{work_id}/link")
-def unlink(work_id: int, session: Session = Depends(get_session)) -> dict:
+def unlink(
+    work_id: int, session: Session = Depends(get_session)
+) -> dict:
     """Отвязать книгу от группы. Книга и её прогресс остаются."""
-    w = _work(session, work_id)
+    user = request_user()
+    w = _work(session, work_id, user)
     gid = w.edition_group_id
     if not gid:
         return editions_payload(session, w)
@@ -213,9 +230,12 @@ class SyncIn(BaseModel):
 
 
 @router.put("/{work_id}/sync")
-def set_sync(work_id: int, body: SyncIn, session: Session = Depends(get_session)) -> dict:
+def set_sync(
+    work_id: int, body: SyncIn, session: Session = Depends(get_session),
+) -> dict:
     """Включить/выключить синхронизацию позиции для группы книги."""
-    w = _work(session, work_id)
+    user = request_user()
+    w = _work(session, work_id, user)
     grp = session.get(EditionGroup, w.edition_group_id) if w.edition_group_id else None
     if not grp:
         raise HTTPException(409, "книга не связана с другими изданиями")
@@ -231,9 +251,12 @@ class MetaIn(BaseModel):
 
 
 @router.put("/{work_id}/meta")
-def set_meta(work_id: int, body: MetaIn, session: Session = Depends(get_session)) -> dict:
+def set_meta(
+    work_id: int, body: MetaIn, session: Session = Depends(get_session),
+) -> dict:
     """Ручная правка языка и метки издания. Пустой язык — снова определять самим."""
-    w = _work(session, work_id)
+    user = request_user()
+    w = _work(session, work_id, user)
     if body.language is not None:
         raw = body.language.strip()
         lang = norm_lang(raw)
@@ -254,14 +277,17 @@ def _card(w: Work) -> dict:
 
 
 @router.get("/{work_id}/suggest")
-def suggest(work_id: int, q: str = "", session: Session = Depends(get_session)) -> dict:
-    """Кандидаты в издания: «похоже на то же произведение» и поиск по библиотеке.
-
-    Ничего не связывает — связь ставит человек кнопкой.
+def suggest(
+    work_id: int, q: str = "", session: Session = Depends(get_session),
+) -> dict:
+    """Кандидаты в издания: «похоже на то же произведение» и поиск по библиотеке
+    пользователя. Ничего не связывает — связь ставит человек кнопкой.
     """
-    w = _work(session, work_id)
-    exclude = {x.id for x in members(session, w.edition_group_id)} | {w.id}
-    others = [x for x in session.exec(select(Work)).all() if x.id not in exclude]
+    user = request_user()
+    w = _work(session, work_id, user)
+    exclude = {x.id for x in members(session, w.edition_group_id, user)} | {w.id}
+    others = [x for x in session.exec(select(Work).where(Work.owner == user)).all()
+              if x.id not in exclude]
     scored = sorted(((ed.suggestion_score(w, x), x) for x in others), key=lambda t: -t[0])
     suggested = [x for s, x in scored if s > 0][:8]
     sug_ids = {x.id for x in suggested}
@@ -278,9 +304,12 @@ def suggest(work_id: int, q: str = "", session: Session = Depends(get_session)) 
 
 
 @router.get("/{work_id}/chapters")
-def chapters(work_id: int, fmt: str = "", session: Session = Depends(get_session)) -> dict:
+def chapters(
+    work_id: int, fmt: str = "", session: Session = Depends(get_session),
+) -> dict:
     """Карта глав издания (номера секций — как у foliate)."""
-    return ed.chapter_map(_work(session, work_id), fmt)
+    user = request_user()
+    return ed.chapter_map(_work(session, work_id, user), fmt)
 
 
 @router.get("/{work_id}/sync-target")
@@ -297,13 +326,14 @@ def sync_target(
     читалка успевает пересохранить её до этого запроса, и сравнение с базой
     давало бы «своё всегда свежее». fmt — формат, в котором открыто издание.
     """
-    w = _work(session, work_id)
+    user = request_user()
+    w = _work(session, work_id, user)
     grp = session.get(EditionGroup, w.edition_group_id) if w.edition_group_id else None
     if not grp:
         return {"apply": False, "reason": "no_group"}
     if not grp.sync:
         return {"apply": False, "reason": "sync_off"}
-    eds = members(session, grp.id)
+    eds = members(session, grp.id, user)
     progs = _progress_of(session, [x.id for x in eds])
     own = own_saved_at if own_saved_at >= 0 else _stamp(progs.get(w.id))
     src = max((x for x in eds if x.id != w.id and progs.get(x.id)),

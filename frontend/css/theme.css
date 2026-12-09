@@ -68,6 +68,12 @@ body.reader-open { height: 100%; overflow: hidden; }
 
 .screen { min-height: 100vh; min-height: 100dvh; }
 [hidden] { display: none !important; }
+/* Разделы только владельца библиотеки (аккаунты сайтов, ReadEra, общая проверка
+   подписок, LLM-разметка): /api/me → is_owner=false ставит класс на <html>,
+   сервер на эти вызовы всё равно ответит 403 (serg/tasks#3615). */
+html.not-owner [data-owner-only] { display: none !important; }
+/* Calibre владельца — только владельцу и READER_CALIBRE_USERS (/api/me → calibre). */
+html.no-calibre [data-calibre-only], html.no-calibre .calibre-badge { display: none !important; }
 
 /* ===================== БИБЛИОТЕКА ===================== */
 .lib-header {

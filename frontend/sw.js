@@ -13,7 +13,7 @@
    НЕ кэшируем: не-GET, кросс-ориджин (Google Fonts и т.п.), редиректы —
    в частности SSO-логин (302 наружу), иначе бы залипала страница входа. */
 
-const SHELL_CACHE = 'reader-shell-v17'
+const SHELL_CACHE = 'reader-shell-v18'
 const API_CACHE = 'reader-api-v1'
 const BOOKS_CACHE = 'reader-books-v1'      // ДОЛЖЕН совпадать с offline.js
 const KEEP = new Set([SHELL_CACHE, API_CACHE, BOOKS_CACHE, 'reader-recent-books-v1', 'reader-pdf-chunks-v1', 'reader-text-packs-v1'])
@@ -231,6 +231,7 @@ self.addEventListener('fetch', (e) => {
       return
     }
     if (url.pathname === '/api/monitored/check/status'
+        || url.pathname === '/api/me'   // кто вошёл — только с сервера (serg/tasks#3615)
         || url.pathname.startsWith('/api/ingest/jobs')) {  // и /jobs/{id}, и список /jobs?…
       e.respondWith(fetch(req).catch(() => offlineResponse()))
       return

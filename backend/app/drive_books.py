@@ -94,6 +94,10 @@ def _meta(path: Path, fmt: str) -> tuple[str, str]:
 
 
 def scan(session: Session, days: int = 7, limit: int = 30, commit: bool = False) -> dict:
+    """Drive ReadEra/Books — диск владельца: книги ложатся в его библиотеку."""
+    from .auth import owner_email
+
+    owner = owner_email()
     recent = _recent(days)[:limit]
     res: dict = {"recent_count": len(recent), "imported": [], "skipped_existing": 0,
                  "skipped_blacklist": [], "errors": []}
@@ -113,12 +117,12 @@ def scan(session: Session, days: int = 7, limit: int = 30, commit: bool = False)
                 res["errors"].append({"path": path, "err": "unknown format"})
                 continue
             sha1 = sha1_of_file(book)
-            if session.exec(select(Work).where(Work.sha1 == sha1)).first():
+            if session.exec(select(Work).where(Work.sha1 == sha1, Work.owner == owner)).first():
                 res["skipped_existing"] += 1
                 continue
             title, author = _meta(book, fmt)
             title = title or Path(path).stem
-            if blacklist.is_blacklisted(session, title=title, author=author):
+            if blacklist.is_blacklisted(session, title=title, author=author, owner=owner):
                 res["skipped_blacklist"].append(title)
                 continue
             dest, _ = import_file(book, sha1)
@@ -127,7 +131,7 @@ def scan(session: Session, days: int = 7, limit: int = 30, commit: bool = False)
                 cov = covers.extract_cover(dest, fmt, sha1)
             except Exception:  # noqa: BLE001
                 cov = None
-            w = Work(title=title, author=author, site="drive-books", source_url="",
+            w = Work(owner=owner, title=title, author=author, site="drive-books", source_url="",
                      sha1=sha1, file_path=str(dest), file_format=fmt,
                      cover_path=str(cov) if cov else None,
                      created_at=utcnow(), updated_at=utcnow())

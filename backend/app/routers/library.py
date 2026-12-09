@@ -2,24 +2,25 @@
 
 from __future__ import annotations
 
-import anyio
-# Явно, а не полагаясь на ленивый __getattr__ пакета: он есть не во всех
-# версиях anyio, а промах вылезет только в рантайме при загрузке книги.
-import anyio.to_thread
+import logging
+import os
 import tempfile
 import zipfile
 from functools import partial
 from pathlib import Path
 from typing import Literal
 
+import anyio
+
+# Явно, а не полагаясь на ленивый __getattr__ пакета: он есть не во всех
+# версиях anyio, а промах вылезет только в рантайме при загрузке книги.
+import anyio.to_thread
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session, select
 
-import logging
-import os
-
 from .. import covers, upload_progress
+from ..auth import as_user, owned_work, request_user, require_owner
 from ..db.models import (
     Bookmark,
     ChapterMeta,
@@ -33,18 +34,52 @@ from ..db.models import (
     utcnow,
 )
 from ..db.session import get_session
-from ..tagging.store import merge_work_tags, try_apply_meta_tags, visible_work_tags
-from ..upload_identity import clean_title, extract_identity
 from ..storage import (
     detect_format,
     extract_books_from_zip,
     import_file,
     sha1_of_file,
 )
+from ..tagging.store import merge_work_tags, try_apply_meta_tags, visible_work_tags
+from ..upload_identity import clean_title, extract_identity
 
 log = logging.getLogger("reader.library")
 
 router = APIRouter(prefix="/api/library", tags=["library"])
+
+
+def remove_unreferenced(session: Session, path_str: str, desc: str, work_id: int) -> None:
+    """Удалить файл с диска, если на него больше не ссылается ни одна книга.
+
+    Файлы книг и обложек общие для всех пользователей (имя по SHA-1, дедуп на
+    диске, serg/tasks#3615): одна и та же книга у двух людей — две Work на один
+    файл. Удаление книги у одного не должно отнимать файл у другого.
+    Вызывать ПОСЛЕ того, как удаляемая книга ушла из БД (или исключена из поиска).
+    """
+    if not path_str:
+        return
+    from sqlalchemy import or_
+
+    other = session.exec(
+        select(Work.id).where(
+            Work.id != work_id,
+            or_(Work.file_path == path_str, Work.cover_path == path_str,
+                Work.converted_path == path_str),
+        )
+    ).first()
+    if other is not None:
+        log.info("%s книги %s не удаляю: им пользуется книга %s (%s)",
+                 desc.capitalize(), work_id, other, path_str)
+        return
+    try:
+        os.remove(path_str)
+    except FileNotFoundError:
+        # Осознанно не считаем ошибкой: файла уже нет на диске (удалён ранее или
+        # не создавался) — цель удаления достигнута, файл отсутствует.
+        log.debug("%s книги %s уже отсутствует на диске: %s",
+                  desc.capitalize(), work_id, path_str)
+    except OSError as e:
+        log.warning("Не удалось удалить %s книги %s (%s): %s", desc, work_id, path_str, e)
 
 
 def _fsize(p: str) -> int:
@@ -112,9 +147,11 @@ def _dedup_works(session: Session) -> int:
     # Группируем по базовому названию (дёшево), внутри — кластеризуем по same_book:
     # одна книга с автором-ником и настоящим именем сливается, тёзки и разные тома —
     # нет (устойчиво к записи автора на разных ресурсах).
-    buckets: dict[str, list[Work]] = defaultdict(list)
+    # Ключ — (владелец, название): книги РАЗНЫХ пользователей не сливаются
+    # никогда, даже одинаковые (serg/tasks#3615).
+    buckets: dict[tuple[str, str], list[Work]] = defaultdict(list)
     for w in session.exec(select(Work)).all():
-        buckets[bi._title_key(w.title)[0]].append(w)
+        buckets[(w.owner or "", bi._title_key(w.title)[0])].append(w)
 
     removed_works = 0
     for ws in buckets.values():
@@ -295,14 +332,8 @@ def _dedup_works(session: Session) -> int:
                         session.delete(dup_prog)
 
                 if dup.file_path and dup.file_path != keep.file_path:
-                    try:
-                        os.remove(dup.file_path)
-                    except FileNotFoundError:
-                        # Осознанно не считаем ошибкой: файла уже нет на диске,
-                        # следовательно цель удаления (убрать лишний файл дубля) уже достигнута.
-                        log.debug("Файл дубля %s уже отсутствует: %s", dup.id, dup.file_path)
-                    except OSError as e:
-                        log.warning("Не удалось удалить файл дубля %s (%s): %s", dup.id, dup.file_path, e)
+                    # Файл может быть и у книги другого пользователя (общий по SHA-1).
+                    remove_unreferenced(session, dup.file_path, "файл дубля", dup.id)
                 merge_work_tags(session, keep, dup)
                 session.delete(dup)
                 removed_works += 1
@@ -326,7 +357,8 @@ def _backfill_covers(session: Session) -> int:
         src = ""
         # 1) встроенная в файл книги (самый надёжный источник).
         if w.file_path and os.path.exists(w.file_path):
-            c = covers.extract_cover(w.file_path, w.file_format, w.sha1)
+            with as_user(w.owner):
+                c = covers.extract_cover(w.file_path, w.file_format, w.sha1)
             src = "embedded" if c else ""
         # 2) настоящая обложка с сайта-источника или зеркал на других сайтах.
         #    Даже поверх ИИ: реальная обложка приоритетнее сгенерированной. Раньше
@@ -335,7 +367,12 @@ def _backfill_covers(session: Session) -> int:
         #    оставалась с ИИ-картинкой. Дженерик-баннер отсекается по md5+форме
         #    кадра внутри fetch_source_cover, так что хорошую ИИ он не затрёт.
         if not c and w.source_url:
-            c = covers.fetch_source_cover(w.source_url, w.sha1, w.title, w.author)
+            # Обход всей базы: от имени владельца книги и в её собственный файл
+            # (cover_key) — чужая обложка с тем же sha1 не затирается (#3615).
+            with as_user(w.owner):
+                c = covers.fetch_source_cover(
+                    w.source_url, covers.cover_key(w), w.title, w.author
+                )
             src = "source" if c else ""
         if c:
             w.cover_path = str(c)
@@ -346,7 +383,8 @@ def _backfill_covers(session: Session) -> int:
     return added_covers
 
 
-@router.post("/maintenance")
+# Глобальное обслуживание всей базы — только владельцу (serg/tasks#3615).
+@router.post("/maintenance", dependencies=[Depends(require_owner)])
 def maintenance(session: Session = Depends(get_session)) -> dict:
     """Убрать дубликаты книг (оставить самый полный файл), подчистить мониторинг,
     добэкафиллить обложки."""
@@ -386,7 +424,8 @@ _LIST_COLUMNS = (
 
 @router.get("")
 def list_works(
-    hidden: bool = False, session: Session = Depends(get_session)
+    hidden: bool = False,
+    session: Session = Depends(get_session),
 ) -> list[dict]:
     """Все произведения, новые сверху — узким набором полей.
 
@@ -396,6 +435,7 @@ def list_works(
     из ~104), горит сериализация: ORM-материализация ~45%, json.dumps ~16%,
     model_dump ~13%.
     """
+    user = request_user()
     result = []
     # Скрытые книги (serg/tasks#923) в обычном списке не показываются; фронт
     # берёт их отдельным запросом ?hidden=1 и только когда человек ищет.
@@ -403,6 +443,8 @@ def list_works(
     # появления колонки, значение может остаться NULL, и сравнение с False
     # потеряло бы их из библиотеки молча.
     cond = Work.hidden.is_(True) if hidden else ~Work.hidden.is_(True)
+    # Только книги вошедшего пользователя (serg/tasks#3615).
+    cond = cond & (Work.owner == user)
     rows = session.exec(
         select(*_LIST_COLUMNS).where(cond).order_by(Work.updated_at.desc())
     ).all()
@@ -442,7 +484,8 @@ def list_works(
     return result
 
 
-@router.post("/backfill-meta")
+# Массовый перескан метаданных всей базы — только владельцу.
+@router.post("/backfill-meta", dependencies=[Depends(require_owner)])
 def backfill_meta(
     session: Session = Depends(get_session), limit: int = 0, force: bool = False
 ) -> dict:
@@ -472,13 +515,13 @@ def backfill_meta(
 
 def _do_refresh_covers() -> None:
     """Фоновое обновление обложек — запускается из refresh_covers."""
-    from ...downloaders import authortoday as _at
-    from ..db.session import get_session as _gs
-    from urllib.parse import urlparse
-    import re as _re
     import logging as _logging
+    import re as _re
+    from urllib.parse import urlparse
 
+    from ...downloaders import authortoday as _at
     from ...downloaders.redirect_guard import check_url, guarded_client, host_matches
+    from ..db.session import get_session as _gs
 
     _log = _logging.getLogger("reader.covers_refresh")
 
@@ -532,23 +575,26 @@ def _do_refresh_covers() -> None:
                 img_bytes = covers.fetch_cover_bytes(at_url)
                 if not img_bytes or len(img_bytes) < 5000:
                     continue
-                new_path = covers.save_cover_bytes(img_bytes, w.sha1)
+                with as_user(w.owner):
+                    new_path = covers.save_cover_bytes(img_bytes, covers.cover_key(w))
                 if new_path:
                     w.cover_path = str(new_path)
                     session.add(w)
                     session.commit()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001 — одна книга не останавливает обход
+                _log.warning("обложки: книга %s «%s» пропущена: %s", w.id, w.title, e)
 
 
-@router.post("/refresh-covers")
+# Обход обложек всей базы — только владельцу.
+@router.post("/refresh-covers", dependencies=[Depends(require_owner)])
 def refresh_covers(background_tasks: BackgroundTasks) -> dict:
     """Запускает обновление обложек с author.today в фоне, возвращает сразу."""
     background_tasks.add_task(_do_refresh_covers)
     return {"status": "started"}
 
 
-@router.post("/scan-drive-books")
+# Google Drive ReadEra/Books — диск владельца; книги ложатся владельцу.
+@router.post("/scan-drive-books", dependencies=[Depends(require_owner)])
 def scan_drive_books(
     days: int = 7,
     limit: int = 30,
@@ -563,12 +609,12 @@ def scan_drive_books(
 
 
 @router.get("/{work_id}")
-def get_work(work_id: int, session: Session = Depends(get_session)) -> dict:
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "work not found")
+def get_work(
+    work_id: int, session: Session = Depends(get_session)
+) -> dict:
+    user = request_user()
+    work = owned_work(session, work_id, user)
     from ..book_revision import file_rev
-
     from ..editions import official_epub_for
 
     d = work.model_dump()
@@ -590,12 +636,12 @@ class WriteStatusIn(BaseModel):
 
 @router.post("/{work_id}/tags")
 def add_work_tag(
-    work_id: int, body: AddTagIn, session: Session = Depends(get_session)
+    work_id: int, body: AddTagIn, session: Session = Depends(get_session),
 ) -> list[dict]:
-    if session.get(Work, work_id) is None:
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    owned_work(session, work_id, user)
     tag = session.get(Tag, body.tag_id)
-    if tag is None or tag.state != "active":
+    if tag is None or tag.state != "active" or tag.owner != user:
         raise HTTPException(404, "active tag not found")
     row = session.get(WorkTag, (work_id, tag.id))
     if row is None:
@@ -608,11 +654,12 @@ def add_work_tag(
 
 @router.delete("/{work_id}/tags/{tag_id}")
 def remove_work_tag(
-    work_id: int, tag_id: int, session: Session = Depends(get_session)
+    work_id: int, tag_id: int, session: Session = Depends(get_session),
 ) -> list[dict]:
-    if session.get(Work, work_id) is None:
-        raise HTTPException(404, "work not found")
-    if session.get(Tag, tag_id) is None:
+    user = request_user()
+    owned_work(session, work_id, user)
+    tag = session.get(Tag, tag_id)
+    if tag is None or tag.owner != user:
         raise HTTPException(404, "tag not found")
     row = session.get(WorkTag, (work_id, tag_id))
     if row is None:
@@ -625,11 +672,10 @@ def remove_work_tag(
 
 @router.put("/{work_id}/write-status")
 def set_write_status(
-    work_id: int, body: WriteStatusIn, session: Session = Depends(get_session)
+    work_id: int, body: WriteStatusIn, session: Session = Depends(get_session),
 ) -> dict:
-    work = session.get(Work, work_id)
-    if work is None:
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    work = owned_work(session, work_id, user)
     work.write_status = body.status
     work.write_status_source = "manual"
     work.write_status_checked_at = utcnow()
@@ -670,7 +716,9 @@ def _completeness(work: Work, session: Session) -> dict:
             session.add(work)
             session.commit()
 
-    mons = session.exec(select(Monitored).where(Monitored.work_id == work.id)).all()
+    mons = session.exec(
+        select(Monitored).where(Monitored.work_id == work.id, Monitored.owner == work.owner)
+    ).all()
     # Из нескольких подписок берём ту, что видела больше глав — она и есть
     # самый полный известный источник.
     best = max(mons, key=lambda m: m.last_seen_chapters or 0, default=None)
@@ -691,10 +739,12 @@ def _completeness(work: Work, session: Session) -> dict:
 
 
 def _add_work(
-    session: Session, title: str, fmt: str, dest: Path, sha1: str, author: str = ""
+    session: Session, title: str, fmt: str, dest: Path, sha1: str, author: str = "",
+    owner: str = "",
 ) -> Work:
-    """Завести запись о загруженной книге."""
+    """Завести запись о загруженной книге (owner — кто загрузил)."""
     work = Work(
+        owner=owner,
         title=title,
         author=author,
         site="upload",
@@ -710,7 +760,9 @@ def _add_work(
     return work
 
 
-async def _import_one(session: Session, path: Path, title: str, job_id: str | None = None) -> tuple[Work, bool]:
+async def _import_one(
+    session: Session, path: Path, title: str, job_id: str | None = None, *, owner: str
+) -> tuple[Work, bool]:
     """Импортировать один файл книги. Возвращает (книга, новая ли она).
 
     Файловые операции — в поток: это async-обработчик, а sha1_of_file читает
@@ -720,8 +772,9 @@ async def _import_one(session: Session, path: Path, title: str, job_id: str | No
     if not fmt:
         raise HTTPException(400, f"неподдерживаемый формат: {path.name}")
     sha1 = await anyio.to_thread.run_sync(sha1_of_file, path)
-    # Дедуп: если книга с таким SHA-1 уже есть — вернуть её.
-    existing = session.exec(select(Work).where(Work.sha1 == sha1)).first()
+    # Дедуп: если книга с таким SHA-1 уже есть У ЭТОГО пользователя — вернуть её.
+    # У другого пользователя та же книга — отдельная Work на тот же файл.
+    existing = session.exec(select(Work).where(Work.sha1 == sha1, Work.owner == owner)).first()
     if existing:
         return existing, False
     dest, _ = await anyio.to_thread.run_sync(import_file, path, sha1)
@@ -732,7 +785,8 @@ async def _import_one(session: Session, path: Path, title: str, job_id: str | No
     found_title, found_author = await anyio.to_thread.run_sync(
         extract_identity, path, fmt, title
     )
-    work = _add_work(session, found_title or clean_title(title) or "Без названия", fmt, dest, sha1, found_author)
+    work = _add_work(session, found_title or clean_title(title) or "Без названия", fmt, dest, sha1,
+                     found_author, owner=owner)
     from .. import bookmeta
     meta = await anyio.to_thread.run_sync(bookmeta.extract_meta, str(dest), fmt)
     # Название и автор уже выбраны extract_identity с отсевом хешей и заглушек.
@@ -753,7 +807,9 @@ async def _import_one(session: Session, path: Path, title: str, job_id: str | No
     return work, True
 
 
-async def _import_zip(session: Session, zip_path: Path, job_id: str | None = None) -> dict:
+async def _import_zip(
+    session: Session, zip_path: Path, job_id: str | None = None, *, owner: str
+) -> dict:
     """Импортировать книги из zip: один файл внутри — одна книга, много — много."""
     with tempfile.TemporaryDirectory() as td:
         try:
@@ -770,7 +826,7 @@ async def _import_zip(session: Session, zip_path: Path, job_id: str | None = Non
         added: list[Work] = []
         duplicates: list[Work] = []
         for p in paths:
-            work, is_new = await _import_one(session, p, p.stem, job_id)
+            work, is_new = await _import_one(session, p, p.stem, job_id, owner=owner)
             (added if is_new else duplicates).append(work)
     return {
         "ok": True,
@@ -787,12 +843,15 @@ class UploadJobIn(BaseModel):
 
 @router.post("/upload/jobs")
 def create_upload_job(payload: UploadJobIn) -> dict:
-    return upload_progress.create(payload.filename)
+    user = request_user()
+    return upload_progress.create(payload.filename, owner=user)
 
 
 @router.post("/upload/jobs/{job_id}/cancel")
 def cancel_upload_job(job_id: str) -> dict:
-    upload_progress.update(job_id, "ошибка загрузки", error="отправка файла прервана — повторите загрузку")
+    user = request_user()
+    upload_progress.update(job_id, "ошибка загрузки",
+                           error="отправка файла прервана — повторите загрузку", owner=user)
     return {"ok": True}
 
 
@@ -803,8 +862,11 @@ async def upload_book(
     job_id: str | None = None,
 ) -> Work | dict:
     """Загрузка с этапами в общей панели; старый контракт ответа сохранён."""
+    user = request_user()
     filename = file.filename or ""
-    job_id = job_id or upload_progress.create(filename)["job_id"]
+    if job_id:
+        upload_progress.check_owner(job_id, user)
+    job_id = job_id or upload_progress.create(filename, owner=user)["job_id"]
     tmp_path = None
     try:
         upload_progress.update(job_id, "приём файла")
@@ -820,10 +882,10 @@ async def upload_book(
                 await tmp.write(chunk)
         upload_progress.update(job_id, "обработка файла")
         if is_zip:
-            result = await _import_zip(session, tmp_path, job_id)
+            result = await _import_zip(session, tmp_path, job_id, owner=user)
             works = result["works"]
         else:
-            result, _ = await _import_one(session, tmp_path, Path(filename).stem, job_id)
+            result, _ = await _import_one(session, tmp_path, Path(filename).stem, job_id, owner=user)
             works = [{"id": result.id, "title": result.title}]
         upload_progress.update(job_id, "добавлено", works=works)
         return result
@@ -832,8 +894,10 @@ async def upload_book(
         reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
         try:
             upload_progress.update(job_id, "ошибка загрузки", error=reason)
-        except HTTPException:
-            pass
+        except HTTPException as e:
+            # Задание уже закрыто (отменено клиентом) — исходную ошибку всё равно
+            # пробрасываем ниже; сам факт видно в журнале.
+            log.warning("загрузка %s: не удалось отметить ошибку в задании: %s", job_id, e.detail)
         raise
     finally:
         if tmp_path:
@@ -857,12 +921,11 @@ class IdentityIn(BaseModel):
 
 @router.put("/{work_id}/identity")
 def rename_book(
-    work_id: int, payload: IdentityIn, session: Session = Depends(get_session)
+    work_id: int, payload: IdentityIn, session: Session = Depends(get_session),
 ) -> dict:
     """Исправить название и автора вручную (serg/tasks#1903)."""
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    work = owned_work(session, work_id, user)
     work.title = payload.title
     work.title_manual = True
     if payload.author is not None:
@@ -879,16 +942,15 @@ class HiddenIn(BaseModel):
 
 @router.put("/{work_id}/hidden")
 def set_hidden(
-    work_id: int, payload: HiddenIn, session: Session = Depends(get_session)
+    work_id: int, payload: HiddenIn, session: Session = Depends(get_session),
 ) -> dict:
     """Скрыть книгу из библиотеки или вернуть её обратно (serg/tasks#923).
 
     updated_at намеренно НЕ трогаем: он задаёт порядок библиотеки, и книга,
     которую вернули из скрытых, прыгала бы на первое место как свежая.
     """
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    work = owned_work(session, work_id, user)
     work.hidden = bool(payload.hidden)
     session.add(work)
     session.commit()
@@ -905,7 +967,7 @@ class MirrorIn(BaseModel):
 
 @router.post("/{work_id}/mirror")
 def add_mirror(
-    work_id: int, payload: MirrorIn, session: Session = Depends(get_session)
+    work_id: int, payload: MirrorIn, session: Session = Depends(get_session),
 ) -> dict:
     """Добавить книге ещё один адрес на сайте (serg/tasks#1853).
 
@@ -914,25 +976,25 @@ def add_mirror(
     Счётчик «видели» стартует с числа глав книги, чтобы новая подписка не
     вызвала полную перекачку на первом же тике.
     """
+    user = request_user()
     from ...accounts import monitor
     from ..blacklist import unblock
     from ..source_url import SourceUrlError, validate_source_url
 
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "work not found")
+    work = owned_work(session, work_id, user)
     # Только сайты-источники reader и только глобальные IP (serg/tasks#1859, SSRF).
     try:
         url = validate_source_url(payload.url)
     except SourceUrlError as e:
         raise HTTPException(400, str(e)) from e
     other = session.exec(
-        select(Monitored).where(Monitored.source_url == url, Monitored.work_id != work_id)
+        select(Monitored).where(Monitored.source_url == url, Monitored.work_id != work_id,
+                                Monitored.owner == user)
     ).first()
     if other and other.work_id:
         raise HTTPException(409, f"этот адрес уже привязан к другой книге (id {other.work_id})")
-    unblock(session, source_url=url)  # явное ручное действие снимает чёрный список
-    mon = monitor.add_monitor(session, url, work.id, int(work.chapters_count or 0))
+    unblock(session, source_url=url, owner=user)  # явное ручное действие снимает чёрный список
+    mon = monitor.add_monitor(session, url, work.id, int(work.chapters_count or 0), owner=user)
     if mon is None:
         raise HTTPException(409, "адрес в чёрном списке")
     if payload.primary and work.source_url != url:
@@ -943,9 +1005,15 @@ def add_mirror(
 
 
 @router.delete("/{work_id}/update-flag")
-def clear_update_flag(work_id: int, session: Session = Depends(get_session)) -> dict:
+def clear_update_flag(
+    work_id: int, session: Session = Depends(get_session)
+) -> dict:
     """Сбросить has_update для книги (пользователь дочитал до конца)."""
-    mons = session.exec(select(Monitored).where(Monitored.work_id == work_id)).all()
+    user = request_user()
+    owned_work(session, work_id, user)
+    mons = session.exec(
+        select(Monitored).where(Monitored.work_id == work_id, Monitored.owner == user)
+    ).all()
     for m in mons:
         if m.has_update:
             m.has_update = False
@@ -966,11 +1034,12 @@ CHILD_MODELS = (
 
 
 @router.delete("/{work_id}")
-def delete_work(work_id: int, session: Session = Depends(get_session)) -> dict:
+def delete_work(
+    work_id: int, session: Session = Depends(get_session)
+) -> dict:
     """Удалить книгу из библиотеки (файл + БД)."""
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    work = owned_work(session, work_id, user)
     # Чёрный список: запоминаем книгу (название/автор + все source_url), чтобы
     # фиды и монитор её больше не докачивали и не показывали в библиотеке.
     from ..blacklist import add_entry as _bl_add
@@ -986,7 +1055,7 @@ def delete_work(work_id: int, session: Session = Depends(get_session)) -> dict:
     converted_path = work.converted_path
 
     # Заносим в blacklist в рамках той же транзакции (без промежуточного commit)
-    _bl_add(session, title=work.title, author=work.author, urls=_urls, commit=False)
+    _bl_add(session, title=work.title, author=work.author, urls=_urls, commit=False, owner=user)
 
     # Удаляем строки из всех дочерних таблиц с FK на work.id в одной транзакции
     for child_cls in CHILD_MODELS:
@@ -1011,30 +1080,13 @@ def delete_work(work_id: int, session: Session = Depends(get_session)) -> dict:
         log.exception("Не удалось удалить книгу %s из БД", work_id)
         raise
 
+    # Файлы общие по SHA-1 (serg/tasks#3615): удаляем, только если ни одна
+    # другая книга (в т.ч. другого пользователя) на них не ссылается.
     for path_str, desc in (
         (file_path, "файл книги"),
         (cover_path, "файл обложки"),
         (converted_path, "конвертированный файл"),
     ):
-        if path_str:
-            try:
-                os.remove(path_str)
-            except FileNotFoundError:
-                # Осознанно не считаем ошибкой: файла уже нет на диске (удалён ранее или
-                # не создавался) — цель удаления достигнута, файл отсутствует.
-                log.debug(
-                    "%s книги %s уже отсутствует на диске: %s",
-                    desc.capitalize(),
-                    work_id,
-                    path_str,
-                )
-            except OSError as e:
-                log.warning(
-                    "Не удалось удалить %s книги %s (%s): %s",
-                    desc,
-                    work_id,
-                    path_str,
-                    e,
-                )
+        remove_unreferenced(session, path_str, desc, work_id)
 
     return {"ok": True}

@@ -175,23 +175,42 @@ def fetch_site_updates(site: str, user: str, pw: str, cookies: dict | None = Non
 
 
 def pull_all(session: Session, sites: list | None = None) -> dict:
-    """Для каждого аккаунта забрать фид и поставить работы на отслеживание."""
+    """Для каждого аккаунта забрать фид и поставить работы на отслеживание.
+
+    Аккаунты — у пользователей (serg/tasks#3615): фид аккаунта ставит подписки
+    его владельцу и помечает только его подписки. Ключ результата — сайт, как
+    раньше; у не-владельца — «сайт:email».
+    """
+    from sqlmodel import select
+    from ..app.auth import as_user, is_owner
+    from ..app.db.models import Account
+
+    owners = sorted(set(session.exec(select(Account.owner)).all()))
+    result: dict = {}
+    for owner in owners:
+        with as_user(owner):
+            for site, res in _pull_owner(session, owner, sites).items():
+                result[site if is_owner(owner) else f"{site}:{owner}"] = res
+    return result
+
+
+def _pull_owner(session: Session, owner: str, sites: list | None) -> dict:
     from sqlmodel import select
     from ..app.db.models import Monitored
 
     result = {}
     for site in (sites or list(_ADAPTERS.keys())):
-        creds = store.creds_for_site(session, site)
+        creds = store.creds_for_site(session, site, owner=owner)
         if not creds:
             continue
-        cookies = store.get_cookies(session, site)
+        cookies = store.get_cookies(session, site, owner=owner)
         try:
             urls, new_cookies = fetch_site_updates(site, creds[0], creds[1], cookies)
             # Для ficbook: пометить уже отслеживаемые книги как has_update=True
             # вместо поштучной проверки через FanFicFare (N запросов → 1 запрос).
             if site == "ficbook" and urls:
                 notif_ids = {_ficbook_book_id(u) for u in urls} - {None}
-                all_mons = session.exec(select(Monitored)).all()
+                all_mons = session.exec(select(Monitored).where(Monitored.owner == owner)).all()
                 marked = 0
                 for m in all_mons:
                     src = m.source_url or ""
@@ -203,11 +222,11 @@ def pull_all(session: Session, sites: list | None = None) -> dict:
                 if marked:
                     session.commit()
             for url in urls:
-                monitor.add_monitor(session, url)
-            store.touch_check(session, site)
+                monitor.add_monitor(session, url, owner=owner)
+            store.touch_check(session, site, owner=owner)
             if new_cookies:
-                store.set_cookies(session, site, new_cookies)
+                store.set_cookies(session, site, new_cookies, owner=owner)
             result[site] = {"found": len(urls)}
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 — ошибка уходит в результат (видна в статусе проверки)
             result[site] = {"error": str(e)[:200]}
     return result

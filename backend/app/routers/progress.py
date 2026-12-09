@@ -6,13 +6,14 @@ foliate-js. На этапе 3 этот же прогресс реконсили�
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
-from ..book_revision import file_rev
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
+from ..auth import owned_work, request_user
+from ..book_revision import file_rev
 from ..db.models import PositionHistory, Progress, Work, utcnow
 from ..db.session import get_session
 
@@ -200,12 +201,20 @@ def effective_ratio(prog: Progress, chapters_now: int) -> float:
 
 
 @router.get("")
-def all_progress(session: Session = Depends(get_session)) -> dict[int, float]:
-    """Все позиции разом {work_id: ratio} — чтобы фронт не делал N запросов на список книг."""
-    rows = session.exec(select(Progress)).all()
+def all_progress(
+    session: Session = Depends(get_session)
+) -> dict[int, float]:
+    """Все позиции пользователя разом {work_id: ratio} — чтобы фронт не делал N
+    запросов на список книг."""
+    user = request_user()
+    rows = session.exec(
+        select(Progress).join(Work, Work.id == Progress.work_id).where(Work.owner == user)
+    ).all()
     chapters = {
         int(w_id): int(cnt or 0)
-        for w_id, cnt in session.exec(select(Work.id, Work.chapters_count)).all()
+        for w_id, cnt in session.exec(
+            select(Work.id, Work.chapters_count).where(Work.owner == user)
+        ).all()
     }
     return {
         int(p.work_id): effective_ratio(p, chapters.get(int(p.work_id), 0))
@@ -221,15 +230,24 @@ def is_finished(prog: Progress, chapters_now: int) -> bool:
 
 
 @router.get("/finished")
-def finished(session: Session = Depends(get_session)) -> list[int]:
-    """id дочитанных книг — для карточек библиотеки (serg/tasks#1853).
+def finished(
+    session: Session = Depends(get_session)
+) -> list[int]:
+    """id дочитанных книг пользователя — для карточек библиотеки (serg/tasks#1853).
 
     Раньше карточка выводила «прочитано» из доли: «осталось меньше главы» — и
     книга с половиной непрочитанной последней главы уже стояла прочитанной."""
-    rows = session.exec(select(Progress).where(Progress.finished_at.is_not(None))).all()
+    user = request_user()
+    rows = session.exec(
+        select(Progress)
+        .join(Work, Work.id == Progress.work_id)
+        .where(Progress.finished_at.is_not(None), Work.owner == user)
+    ).all()
     chapters = {
         int(w_id): int(cnt or 0)
-        for w_id, cnt in session.exec(select(Work.id, Work.chapters_count)).all()
+        for w_id, cnt in session.exec(
+            select(Work.id, Work.chapters_count).where(Work.owner == user)
+        ).all()
     }
     return [
         int(p.work_id) for p in rows if is_finished(p, chapters.get(int(p.work_id), 0))
@@ -242,16 +260,15 @@ class FinishedIn(BaseModel):
 
 @router.put("/{work_id}/finished")
 def set_finished(
-    work_id: int, body: FinishedIn, session: Session = Depends(get_session)
+    work_id: int, body: FinishedIn, session: Session = Depends(get_session),
 ) -> dict:
     """Ручная отметка «прочитано» со страницы книги (serg/tasks#1853).
 
     Автоматически книга становится прочитанной только на последней странице; у
     книг с хвостом «об авторе»/послесловием до неё не листают — для них и
     нужна ручная отметка. Позицию чтения не трогает."""
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    work = owned_work(session, work_id, user)
     prog = session.exec(select(Progress).where(Progress.work_id == work_id)).first()
     if not prog:
         prog = Progress(work_id=work_id, chapters_at_read=int(work.chapters_count or 0))
@@ -267,15 +284,18 @@ def set_finished(
 
 
 @router.get("/{work_id}")
-def get_progress(work_id: int, session: Session = Depends(get_session)) -> Progress:
+def get_progress(
+    work_id: int, session: Session = Depends(get_session)
+) -> Progress:
+    user = request_user()
+    work = owned_work(session, work_id, user)
     prog = session.exec(select(Progress).where(Progress.work_id == work_id)).first()
     if not prog:
         # Пустой прогресс по умолчанию (книга ещё не открывалась).
         return Progress(work_id=work_id, ratio=0.0, locator="", source="web")
     # Доля — с поправкой на выросшую книгу; locator и якорь возвращаем как есть,
     # позиция восстанавливается по ним, а не по доле.
-    work = session.get(Work, work_id)
-    prog.ratio = effective_ratio(prog, work.chapters_count if work else 0)
+    prog.ratio = effective_ratio(prog, work.chapters_count or 0)
     return prog
 
 
@@ -309,9 +329,8 @@ def set_progress(
     клиента сдвинули: его base_rev устарела, вкладка другая и место другое.
     Тогда прежняя позиция уезжает в историю с подписью, где её читали.
     """
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    work = owned_work(session, work_id, user)
 
     import time as _time
 
@@ -410,6 +429,8 @@ def get_history(
     work_id: int, session: Session = Depends(get_session)
 ) -> list[PositionHistory]:
     """Прошлые позиции книги, новые первыми."""
+    user = request_user()
+    owned_work(session, work_id, user)
     return list(
         session.exec(
             select(PositionHistory)
@@ -428,8 +449,8 @@ def add_history(
 ) -> PositionHistory:
     """Положить позицию в историю (читалка зовёт это после явного перехода —
     оглавление, сноска, поиск…). Повтор с тем же client_id — та же строка."""
-    if not session.get(Work, work_id):
-        raise HTTPException(404, "work not found")
+    user = request_user()
+    owned_work(session, work_id, user)
     if body.client_id:
         seen = session.exec(
             select(PositionHistory)
@@ -452,8 +473,12 @@ def add_history(
 
 
 @router.delete("/{work_id}/history")
-def clear_history(work_id: int, session: Session = Depends(get_session)) -> dict:
+def clear_history(
+    work_id: int, session: Session = Depends(get_session)
+) -> dict:
     """Очистить историю переходов книги."""
+    user = request_user()
+    owned_work(session, work_id, user)
     rows = session.exec(
         select(PositionHistory).where(PositionHistory.work_id == work_id)
     ).all()

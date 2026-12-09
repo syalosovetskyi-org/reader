@@ -335,7 +335,8 @@ def official_epub_for(session, work):
     if (work.file_format or "").lower() in FLOWING_FORMATS:
         return None
     siblings = session.exec(
-        select(Work).where(Work.edition_group_id == work.edition_group_id, Work.id != work.id)
+        select(Work).where(Work.edition_group_id == work.edition_group_id, Work.id != work.id,
+                           Work.owner == work.owner)
     ).all()
     for w in siblings:
         if (w.file_format or "").lower() in FLOWING_FORMATS and w.file_path and same_text(work, w):

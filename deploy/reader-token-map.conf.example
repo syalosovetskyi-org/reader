@@ -14,3 +14,14 @@ map $http_x_reader_token $reader_token_ok {
     default                                                              0;
     "REPLACE_WITH_openssl_rand_hex_32"                                   1;
 }
+
+# Чей это токен (serg/tasks#3615): бэкенд делит библиотеки по X-Reader-User, и
+# запрос по токену идёт мимо vps-sso — email берётся отсюда. Тот же токен, что
+# выше. Значение — email владельца: замените плейсхолдер OWNER_EMAIL на то же,
+# что READER_OWNER_EMAIL бэкенда. Используется map'ом $reader_user в
+# nginx-reader.ibotz.fun.conf. Токен другого человека — отдельная строка в обоих
+# map с его email.
+map $http_x_reader_token $reader_token_user {
+    default                                                              "";
+    "REPLACE_WITH_openssl_rand_hex_32"                                   "OWNER_EMAIL";
+}

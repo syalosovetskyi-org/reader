@@ -1,6 +1,7 @@
 // Библиотека: список книг, ingest/upload, ReadEra-sync, тема библиотеки.
 import { $, escapeHtml, toast } from './core/dom.js'
 import { api } from './core/api.js'
+import { me } from './core/user.js'
 import { watchDownloads, updateUpload, finishUpload, onDownloadFinished } from './downloads.js'
 import { prefs, savePrefs } from './core/prefs.js'
 import { currentWork } from './core/state.js'
@@ -243,6 +244,9 @@ function ensureHidden() {
 let calibreReq = null
 function ensureCalibre() {
   if (calibreReq || libCalibre.length) return
+  // Calibre владельца открыт не всем (/api/me → calibre, serg/tasks#3615):
+  // без доступа каталог не грузим и карточек Calibre в поиске не показываем.
+  if (me && !me.calibre) return
   calibreReq = api.get('/api/calibre/books')
     .then((books) => {
       setLibCalibre(books || [])

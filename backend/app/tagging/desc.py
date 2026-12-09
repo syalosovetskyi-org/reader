@@ -71,10 +71,12 @@ def candidate_query():
     )
 
 
-def queued_count(session: Session) -> int:
-    return session.exec(
-        select(func.count()).select_from(candidate_query().subquery())
-    ).one()
+def queued_count(session: Session, owner: str | None = None) -> int:
+    """Сколько книг ждут шага 2; owner — только книги этого пользователя."""
+    q = candidate_query()
+    if owner is not None:
+        q = q.where(Work.owner == owner)
+    return session.exec(select(func.count()).select_from(q.subquery())).one()
 
 
 def is_running() -> bool:
@@ -83,7 +85,10 @@ def is_running() -> bool:
 
 def build_messages(session: Session, work: Work) -> list[dict]:
     vocab: dict[str, list[str]] = {}
-    for tag in session.exec(select(Tag).where(Tag.state == "active").order_by(Tag.id)):
+    # Словарь — владельца книги (serg/tasks#3615): у каждого пользователя свой.
+    for tag in session.exec(
+        select(Tag).where(Tag.state == "active", Tag.owner == work.owner).order_by(Tag.id)
+    ):
         vocab.setdefault(tag.group, []).append(tag.name)
     known = session.exec(
         select(Tag.name)
@@ -142,7 +147,7 @@ def infer_description(messages: list[dict]) -> DescResult:
 
 def apply_desc_tags(session: Session, work: Work, result: DescResult) -> dict:
     """Применить ответ; commit принадлежит вызывающему. Ручные запреты сохраняем."""
-    tags = session.exec(select(Tag).order_by(Tag.id)).all()
+    tags = session.exec(select(Tag).where(Tag.owner == work.owner).order_by(Tag.id)).all()
     by_name = {normalize(tag.name): tag for tag in tags}
     by_id = {tag.id: tag for tag in tags}
     by_key = {(tag.group, tag.name): tag for tag in tags}
@@ -198,7 +203,8 @@ def apply_desc_tags(session: Session, work: Work, result: DescResult) -> dict:
                 log.debug("Книга %s: неизвестная группа %r", work.id, proposal.group)
                 continue
             tag = Tag(
-                name=proposal.name.strip(), group=proposal.group, state="proposed"
+                name=proposal.name.strip(), group=proposal.group, state="proposed",
+                owner=work.owner,
             )
             session.add(tag)
             session.flush()

@@ -12,6 +12,8 @@ from pathlib import Path
 
 from .config import COVERS_DIR
 
+log = logging.getLogger("reader.covers")
+
 # ---------------- чёрный список дженерик-«обложек» ----------------
 # Некоторые источники на страницу фика БЕЗ своей обложки отдают одну и ту же
 # заглушку-баннер сайта (og:image). Такую картинку НЕ считаем обложкой — иначе
@@ -118,8 +120,58 @@ def extract_cover(file_path: str | Path, fmt: str, sha1: str) -> Path | None:
     if not data or is_generic_cover(data):
         return None
     COVERS_DIR.mkdir(parents=True, exist_ok=True)
-    out = COVERS_DIR / f"{sha1}{_img_ext(data)}"
+    out = _out_path(sha1, _img_ext(data))
     out.write_bytes(data)
+    return out
+
+
+def cover_key(work) -> str:
+    """Имя файла обложки конкретной книги: `<sha1>-w<work_id>` (serg/tasks#3615).
+
+    Раньше обложка лежала в общем `<sha1>.<ext>`: у двух людей с одной и той же
+    книгой (один sha1) скачанная или сгенерированная обложка одного затирала
+    обложку другого. Старые файлы `<sha1>.<ext>` не трогаем — на них по-прежнему
+    ссылаются книги владельца."""
+    base = work.sha1 or (f"cal{work.calibre_id}" if getattr(work, "calibre_id", None) else "")
+    if work.id:
+        return f"{base}-w{work.id}" if base else f"w{work.id}"
+    if base:
+        return base
+    import uuid
+
+    return uuid.uuid4().hex
+
+
+def _out_path(key: str, ext: str) -> Path:
+    """Куда писать обложку с именем `key`: сам `<key><ext>`, если этот файл не
+    обложка книги ДРУГОГО пользователя; иначе — `<key>-u<хеш пользователя><ext>`.
+
+    Страховка для путей, где id книги ещё нет (новая книга) или имя по
+    содержимому файла (`extract_cover`): чужой файл не перезаписывается никогда."""
+    out = COVERS_DIR / f"{key}{ext}"
+    if not out.exists():
+        return out
+    from .auth import acting_owner
+
+    me = acting_owner()
+    try:
+        from sqlmodel import Session, select
+
+        from .db import session as _dbs
+        from .db.models import Work
+
+        with Session(_dbs.engine) as s:
+            owners = set(
+                s.exec(select(Work.owner).where(Work.cover_path == str(out))).all()
+            )
+    except Exception as e:  # noqa: BLE001 — не знаем, чей файл: пишем в свой
+        log.warning("обложка %s: не удалось проверить владельцев (%s) — пишу отдельным файлом", out.name, e)
+        owners = {None}
+    if owners - {me}:
+        import hashlib
+
+        tag = hashlib.sha1(me.encode(), usedforsecurity=False).hexdigest()[:8]
+        return COVERS_DIR / f"{key}-u{tag}{ext}"
     return out
 
 
@@ -163,10 +215,12 @@ def fetch_cover_bytes(source_url: str) -> bytes | None:
 
 
 def save_cover_bytes(data: bytes, sha1: str) -> Path | None:
+    """Сохранить обложку как `<sha1><ext>`; `sha1` — ключ имени (для известной
+    книги — cover_key(work)). Чужую обложку не перезаписывает (_out_path)."""
     if not data or is_generic_cover(data):
         return None
     COVERS_DIR.mkdir(parents=True, exist_ok=True)
-    out = COVERS_DIR / f"{sha1}{_img_ext(data)}"
+    out = _out_path(sha1, _img_ext(data))
     if out.exists() and out.stat().st_size == len(data):
         return out  # обложка не изменилась — не перезаписываем
     out.write_bytes(data)
@@ -229,7 +283,8 @@ def fetch_source_cover(
 
 
 def generate_cover(
-    meta: dict, sha1: str, salt: str = "", provider: str | None = None
+    meta: dict, sha1: str, salt: str = "", provider: str | None = None,
+    key: str | None = None,
 ) -> Path | None:
     """Сгенерировать обложку ИИ (ComfyUI/Pollinations/OpenAI) и сохранить файлом.
 
@@ -241,7 +296,8 @@ def generate_cover(
     data = imagegen.generate({**meta, "sha1": sha1}, salt=salt, provider=provider)
     if not data or len(data) < 500:
         return None
-    return save_cover_bytes(data, sha1)
+    # Файл — по ключу книги (cover_key), сид генерации — по sha1, как раньше.
+    return save_cover_bytes(data, key or sha1)
 
 
 def _fetch(url: str, ua: str, binary: bool = False, base: str = ""):

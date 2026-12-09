@@ -46,7 +46,12 @@ def import_progress(session: Session, bak_path: str | Path | None = None) -> dic
         return {"ok": False, "reason": "нет доступного бэкапа ReadEra", "updated": 0}
 
     docs = backup.read_backup(path)
-    works = session.exec(select(Work).where(Work.sha1 != "")).all()
+    # ReadEra — телефон владельца (serg/tasks#3615): только его книги.
+    from ..app.auth import owner_email
+
+    works = session.exec(
+        select(Work).where(Work.sha1 != "", Work.owner == owner_email())
+    ).all()
     updated = 0
     for w in works:
         redoc = docs.get(w.sha1)
@@ -95,7 +100,12 @@ def export_progress(session: Session) -> dict:
 
     docs = backup.read_backup(path)
     updates: dict[str, tuple[float, int]] = {}
-    works = session.exec(select(Work).where(Work.sha1 != "")).all()
+    # ReadEra — телефон владельца (serg/tasks#3615): только его книги.
+    from ..app.auth import owner_email
+
+    works = session.exec(
+        select(Work).where(Work.sha1 != "", Work.owner == owner_email())
+    ).all()
     for w in works:
         redoc = docs.get(w.sha1)
         if not redoc:

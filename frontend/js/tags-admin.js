@@ -83,7 +83,7 @@ function mount() {
   overlay.innerHTML = `<section class="modal tags-admin" role="dialog" aria-modal="true" aria-labelledby="tags-admin-title" tabindex="-1">
     <header class="tags-admin-head"><h2 id="tags-admin-title">Новые теги</h2><span id="tags-admin-count" class="tag-muted" role="status"></span><button id="tags-admin-close" type="button" class="btn-ghost" aria-label="Закрыть новые теги">✕</button></header>
     <div id="tags-admin-progress" class="tags-progress"></div>
-    <button id="tags-run" type="button" class="btn-primary">Разметить ещё 40</button>
+    <button id="tags-run" data-owner-only type="button" class="btn-primary">Разметить ещё 40</button>
     <div id="tags-proposals" aria-live="polite"></div></section>`
   document.body.append(overlay)
   $('#tags-admin-close').addEventListener('click', close)

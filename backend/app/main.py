@@ -9,10 +9,11 @@ import logging
 import sys
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from . import ingestjob, scheduler
+from .auth import calibre_allowed, current_user, is_owner, warn_dev_user_in_prod
 from .config import FRONTEND_DIR
 from .db.session import init_db
 from .routers import article, accounts, bookmarks, calibre, convert, editions, highlights, ingest, library, progress, reader, readera, tags, translate, tts
@@ -40,6 +41,7 @@ def _setup_logging() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _setup_logging()
+    warn_dev_user_in_prod()
     init_db()
     # Очередь скачиваний в БД: сперва вернуть свои задания, прерванные крэшем,
     # потом поднять воркеры (serg/tasks#892).
@@ -68,21 +70,19 @@ async def _no_cache_ui(request, call_next):
         resp.headers["Cache-Control"] = "no-cache, must-revalidate"
     return resp
 
-app.include_router(library.router)
-app.include_router(reader.router)
-app.include_router(convert.router)
-app.include_router(progress.router)
-app.include_router(bookmarks.router)
-app.include_router(highlights.router)
-app.include_router(ingest.router)
-app.include_router(calibre.router)
-app.include_router(readera.router)
-app.include_router(accounts.router)
-app.include_router(tts.router)
-app.include_router(article.router)
-app.include_router(translate.router)
-app.include_router(editions.router)
-app.include_router(tags.router)
+# Каждый роутер API — только с пользователем (X-Reader-User, serg/tasks#3615):
+# без него 401. Проверка «чья книга» — внутри обработчиков (auth.owned_work).
+_USER = [Depends(current_user)]
+for _r in (library, reader, convert, progress, bookmarks, highlights, ingest, calibre,
+           readera, accounts, tts, article, translate, editions, tags):
+    app.include_router(_r.router, dependencies=_USER)
+
+
+@app.get("/api/me")
+def me(user: str = Depends(current_user)) -> dict:
+    """Кто вошёл: фронт по is_owner прячет разделы владельца и чистит кэши
+    при смене пользователя в том же браузере."""
+    return {"email": user, "is_owner": is_owner(user), "calibre": calibre_allowed(user)}
 
 
 @app.get("/api/health")

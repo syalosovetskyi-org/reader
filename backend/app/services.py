@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 
@@ -19,6 +20,8 @@ from .db.models import Progress, Work, utcnow
 from .storage import import_file, sha1_of_file
 from .tagging.store import try_apply_meta_tags
 
+log = logging.getLogger("reader.services")
+
 
 def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r'["“”«»\'`]', "", (s or "")).strip().lower())
@@ -29,8 +32,8 @@ def _push_readera(dest) -> None:
         from ..readera import gdrive
 
         gdrive.push_book(dest)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001 — ReadEra вторична, книга уже в библиотеке
+        log.warning("ReadEra: книгу %s не удалось положить в Drive: %s", dest, e)
 
 
 def _apply_file(work: Work, dest: Path, result: DownloadResult, sha1: str, session: Session) -> None:
@@ -55,8 +58,18 @@ def _apply_file(work: Work, dest: Path, result: DownloadResult, sha1: str, sessi
         counted = 0
     if counted or result.num_chapters:
         work.chapters_count = counted or result.num_chapters
-    work.calibre_id = calibre.add_book(dest) or work.calibre_id
+    # Calibre и Drive ReadEra — хозяйство владельца (serg/tasks#3615): книги
+    # других пользователей туда не уходят, иначе синк каталога Calibre завёл бы
+    # их ссылками в библиотеку владельца, а ReadEra — на его телефон.
+    from .auth import is_owner
+
+    owner_book = is_owner(work.owner)
+    if owner_book:
+        work.calibre_id = calibre.add_book(dest) or work.calibre_id
     cover = covers.extract_cover(dest, result.file_format, sha1)
+    # Скачанные/найденные обложки — в свой файл книги, не в общий <sha1>
+    # (serg/tasks#3615); у новой книги id ещё нет — тогда страхует _out_path.
+    cover_key = f"{sha1}-w{work.id}" if work.id else sha1
     # Из файла ЗЕРКАЛА нередко извлекается не обложка, а баннер или логотип сайта
     # (serg/tasks#984: PNG 122×41 из readli-epub). Такой картинкой нельзя затирать
     # уже имеющуюся настоящую обложку: выдача /cover считает её мусором и отвечает
@@ -69,11 +82,11 @@ def _apply_file(work: Work, dest: Path, result: DownloadResult, sha1: str, sessi
     if not cover and result.file_format == "epub":
         desc = covers._epub_description(dest)
         if desc:
-            cover = covers.cover_from_description(desc, sha1)
+            cover = covers.cover_from_description(desc, cover_key)
             cover_src = "description" if cover else ""
     if not cover and result.source_url:
         cover = covers.fetch_source_cover(
-            result.source_url, sha1, result.title, result.author
+            result.source_url, cover_key, result.title, result.author
         )
         cover_src = "source" if cover else ""
     picked = _pick_cover(cover, cover_src, work)
@@ -91,13 +104,15 @@ def _apply_file(work: Work, dest: Path, result: DownloadResult, sha1: str, sessi
     if meta:
         bookmeta.apply_meta(work, meta, overwrite=True)
     try_apply_meta_tags(session, work)
-    _push_readera(dest)
+    if owner_book:
+        _push_readera(dest)
 
 
-def _find_existing(session: Session, result: DownloadResult) -> Work | None:
+def _find_existing(session: Session, result: DownloadResult, owner: str) -> Work | None:
+    """Уже лежащая книга ЭТОГО пользователя (у другого та же книга — своя Work)."""
     if result.source_url:
         w = session.exec(
-            select(Work).where(Work.source_url == result.source_url)
+            select(Work).where(Work.source_url == result.source_url, Work.owner == owner)
         ).first()
         if w:
             return w
@@ -119,7 +134,7 @@ def _find_existing(session: Session, result: DownloadResult) -> Work | None:
         return _rt["t"]
 
     if _norm(result.title):
-        for w in session.exec(select(Work)).all():
+        for w in session.exec(select(Work).where(Work.owner == owner)).all():
             gtb = (
                 (lambda w=w: extract_text_sample(w.file_path, w.file_format))
                 if w.file_path
@@ -303,11 +318,18 @@ def _pick_cover(new_cover, new_src: str, work: Work) -> tuple[str, str] | None:
     return str(new_cover), new_src
 
 
-def register_download(result: DownloadResult, session: Session) -> Work:
+def register_download(
+    result: DownloadResult, session: Session, owner: str | None = None
+) -> Work:
+    """Завести/обновить книгу в библиотеке `owner` (по умолчанию — пользователь
+    запроса или фонового задания, auth.acting_owner)."""
+    from .auth import acting_owner
+
+    owner = owner or acting_owner()
     src = Path(result.file_path)
     sha1 = sha1_of_file(src)
 
-    existing = _find_existing(session, result)
+    existing = _find_existing(session, result, owner)
     if existing:
         if existing.sha1 != sha1:
             # Заменяем файл только если новый «полнее» — по длине извлекаемого ТЕКСТА
@@ -392,6 +414,7 @@ def register_download(result: DownloadResult, session: Session) -> Work:
 
     dest, _ = import_file(src, sha1)
     work = Work(
+        owner=owner,
         title=result.title or dest.stem,
         author=result.author,
         site=result.site,

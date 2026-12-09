@@ -152,7 +152,10 @@ def fetch_for_work(work_id: int) -> int:
             if not url:
                 log.info("у работы %s нет source_url — даты глав брать негде", work_id)
                 return 0
-            creds = store.creds_for_host(session, _host(url))
+            # Поток пула без контекста запроса: креды — ЯВНО владельца книги,
+            # иначе acting_owner() подставил бы владельца библиотеки (#3615).
+            owner = work.owner
+            creds = store.creds_for_host(session, _host(url), owner=owner)
 
         if not fff.supports(url) and not _forum(url):
             # Сайт вне FanFicFare (например author.today) — это не ошибка, но и
@@ -160,7 +163,10 @@ def fetch_for_work(work_id: int) -> int:
             log.info("FanFicFare не обслуживает %s — даты глав не собраны", _host(url))
             return 0
 
-        meta = fff.get_meta(url, creds=creds, timeout=180, extra=FFF_OPTIONS)
+        from .auth import as_user
+
+        with as_user(owner):
+            meta = fff.get_meta(url, creds=creds, timeout=180, extra=FFF_OPTIONS)
         if not meta:
             log.warning("метаданные %s пусты — даты глав не собраны", url)
             return 0

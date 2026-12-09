@@ -42,7 +42,7 @@ from .db.session import engine
 log = logging.getLogger("reader.ingest")
 
 SLOTS = 2  # FanFicFare — отдельный процесс ~200 МБ, у юнита MemoryMax 1G
-MAX_ACTIVE = 20  # queued + running; сверх — 429, а не бесконечная очередь
+MAX_ACTIVE = 20  # queued + running на пользователя; сверх — 429, а не бесконечная очередь
 POLL_S = 3.0
 CRASH_RETRY_DELAY = timedelta(seconds=10)
 # Пауза перед повтором после ОБЫЧНОЙ ошибки скачивания (сеть моргнула, сайт
@@ -93,7 +93,7 @@ _generation = 0
 
 
 class QueueFull(Exception):
-    """Активных заданий уже MAX_ACTIVE."""
+    """У пользователя уже MAX_ACTIVE активных заданий."""
 
 
 def now() -> datetime:
@@ -158,23 +158,34 @@ def _public(row: IngestJob, **extra) -> dict:
     return snap
 
 
-def _active_by_query(s: Session, query: str) -> IngestJob | None:
+def _active_by_query(s: Session, query: str, owner: str) -> IngestJob | None:
     return s.exec(
-        select(IngestJob).where(IngestJob.query == query, col(IngestJob.status).in_(_ACTIVE))
+        select(IngestJob).where(
+            IngestJob.owner == owner,
+            IngestJob.query == query,
+            col(IngestJob.status).in_(_ACTIVE),
+        )
     ).first()
 
 
-def enqueue(query: str, kind: str = "ingest") -> dict:
-    """Поставить скачивание в очередь. Тот же активный запрос — то же задание."""
+def enqueue(query: str, kind: str = "ingest", owner: str | None = None) -> dict:
+    """Поставить скачивание в очередь. Тот же активный запрос того же
+    пользователя — то же задание; книга ляжет в библиотеку `owner`."""
+    from .auth import acting_owner
+
+    owner = owner or acting_owner()
     with _enqueue_lock, Session(engine) as s:
-        existing = _active_by_query(s, query)
+        existing = _active_by_query(s, query, owner)
         if existing is not None:
             return _public(existing, deduplicated=True)
-        active = len(s.exec(select(IngestJob.id).where(col(IngestJob.status).in_(_ACTIVE))).all())
+        # Лимит — на пользователя: чужая очередь не даёт ему 429 (serg/tasks#3615).
+        active = len(s.exec(select(IngestJob.id).where(
+            col(IngestJob.status).in_(_ACTIVE), IngestJob.owner == owner)).all())
         if active >= MAX_ACTIVE:
             raise QueueFull(f"в очереди уже {active} скачиваний — дождитесь окончания")
         t = now()
-        row = IngestJob(id=uuid.uuid4().hex, kind=kind, query=query, created_at=t, updated_at=t)
+        row = IngestJob(id=uuid.uuid4().hex, kind=kind, query=query, created_at=t, updated_at=t,
+                        owner=owner)
         s.add(row)
         try:
             s.commit()
@@ -182,7 +193,7 @@ def enqueue(query: str, kind: str = "ingest") -> dict:
             # Та же ссылка встала в очередь параллельно (другой процесс на этой БД):
             # уникальный индекс отбил дубль — отдаём существующее задание.
             s.rollback()
-            existing = _active_by_query(s, query)
+            existing = _active_by_query(s, query, owner)
             if existing is None:
                 raise
             return _public(existing, deduplicated=True)
@@ -193,24 +204,36 @@ def enqueue(query: str, kind: str = "ingest") -> dict:
     return snap
 
 
-def get(job_id: str) -> dict | None:
+def get(job_id: str, owner: str | None = None) -> dict | None:
+    """Задание пользователя `owner` (по умолчанию — пользователь запроса/задания);
+    чужое — как несуществующее (None → 404)."""
+    from .auth import acting_owner
+
+    owner = owner or acting_owner()
     with Session(engine) as s:
         row = s.get(IngestJob, job_id)
-        return _public(row) if row is not None else None
+        return _public(row) if row is not None and row.owner == owner else None
 
 
-def list_jobs(limit: int = 20, recent_hours: int = 24) -> dict:
-    """Задания для панели: все активные (по времени постановки) и завершённые за
-    последние recent_hours (свежие первыми)."""
+def list_jobs(limit: int = 20, recent_hours: int = 24, owner: str | None = None) -> dict:
+    """Задания пользователя `owner` (по умолчанию — пользователь запроса) для
+    панели: все активные (по времени постановки) и завершённые за последние
+    recent_hours (свежие первыми)."""
+    from .auth import acting_owner
+
+    owner = owner or acting_owner()
     limit = max(1, min(int(limit), 100))
     t = now()
     with Session(engine) as s:
         active = s.exec(
-            select(IngestJob).where(col(IngestJob.status).in_(_ACTIVE)).order_by(col(IngestJob.created_at))
+            select(IngestJob)
+            .where(IngestJob.owner == owner, col(IngestJob.status).in_(_ACTIVE))
+            .order_by(col(IngestJob.created_at))
         ).all()
         recent = s.exec(
             select(IngestJob)
             .where(
+                IngestJob.owner == owner,
                 col(IngestJob.status).in_(("done", "error")),
                 col(IngestJob.finished_at) >= t - timedelta(hours=recent_hours),
             )
@@ -372,9 +395,13 @@ def process_one() -> bool:
     try:
         if row.kind != "ingest":
             raise ValueError(f"неизвестный вид задания: {row.kind}")
+        from .auth import as_user
         from .ingest_service import run_ingest_job  # ленивый импорт: цикл через роутер
 
-        run_ingest_job(row.id, row.query)
+        # Задание выполняется от имени того, кто его поставил: книга, креды
+        # аккаунта, чёрный список и подписка — его (serg/tasks#3615).
+        with as_user(row.owner):
+            run_ingest_job(row.id, row.query)
     except DownloaderError as e:
         # Причину с длительностью ingest_service уже записал warning'ом.
         _finish_error(row.id, str(e))

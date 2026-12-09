@@ -1,6 +1,9 @@
 // Точка входа читалки: подключение модулей (слушатели навешиваются на импорте)
 // и стартовая инициализация.
 import '/vendor/foliate-js/view.js'
+// Первым из своих модулей: top-level await /api/me — чистка данных прежнего
+// пользователя должна закончиться до того, как библиотека нарисуется из снимка.
+import './core/user.js'
 import { $ } from './core/dom.js'
 import { api, onAuthRequired } from './core/api.js'
 import { reconcileOffline } from './core/offline.js'

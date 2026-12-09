@@ -17,45 +17,62 @@ from sqlmodel import Session
 
 from ..downloaders import webarticle
 from ..downloaders.base import DownloaderError
+from .auth import as_user
 from .db.session import engine
 from .services import register_download
 
 _lock = threading.Lock()
-_state: dict = {
-    "status": "idle",       # idle | running | done | error
-    "kind": None,           # discover | build | auto
-    "started_at": None,
-    "finished_at": None,
-    "progress": {"current": 0, "total": 0, "url": "", "stage": ""},
-    "result": None,
-    "error": None,
-}
+
+
+def _new_state() -> dict:
+    return {
+        "status": "idle",       # idle | running | done | error
+        "kind": None,           # discover | build | auto
+        "started_at": None,
+        "finished_at": None,
+        "progress": {"current": 0, "total": 0, "url": "", "stage": ""},
+        "result": None,
+        "error": None,
+    }
+
+
+# Слот и состояние — у каждого пользователя свои (serg/tasks#3615): папа не видит
+# статуса/результата сборки Сержа и не упирается в его идущую задачу. Внутри
+# одного пользователя по-прежнему одна задача за раз.
+_states: dict[str, dict] = {}
+
+
+def _state_of(owner: str) -> dict:
+    with _lock:
+        return _states.setdefault(owner, _new_state())
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def state() -> dict:
-    snap = dict(_state)
-    snap["progress"] = dict(_state["progress"])
+def state(owner: str) -> dict:
+    st = _state_of(owner)
+    snap = dict(st)
+    snap["progress"] = dict(st["progress"])
     return snap
 
 
-def _begin(kind: str) -> dict | None:
-    """Занять слот. Вернёт состояние-отказ, если задача уже идёт."""
+def _begin(kind: str, owner: str) -> dict | None:
+    """Занять слот пользователя. Вернёт состояние-отказ, если его задача уже идёт."""
+    st = _state_of(owner)
     with _lock:
-        if _state["status"] == "running":
-            return {"status": "running", "kind": _state["kind"],
-                    "started_at": _state["started_at"]}
-        _state.update(status="running", kind=kind, started_at=_now(),
-                      finished_at=None, result=None, error=None)
-        _state["progress"].update(current=0, total=0, url="", stage="")
+        if st["status"] == "running":
+            return {"status": "running", "kind": st["kind"],
+                    "started_at": st["started_at"]}
+        st.update(status="running", kind=kind, started_at=_now(),
+                  finished_at=None, result=None, error=None)
+        st["progress"].update(current=0, total=0, url="", stage="")
     return None
 
 
-def _finish(result: dict | None = None, error: str | None = None) -> None:
-    _state.update(
+def _finish(st: dict, result: dict | None = None, error: str | None = None) -> None:
+    st.update(
         status="error" if error else "done",
         finished_at=_now(),
         result=result,
@@ -63,36 +80,48 @@ def _finish(result: dict | None = None, error: str | None = None) -> None:
     )
 
 
-def start_discover(url: str) -> dict:
+def start_discover(url: str, owner: str) -> dict:
     """Найти остальные части серии по одной ссылке (в фоне)."""
-    busy = _begin("discover")
+    busy = _begin("discover", owner)
     if busy:
         return busy
+    st = _state_of(owner)
 
     def _run() -> None:
+        # Поток без контекста запроса: всё — от имени пользователя, начавшего задачу.
+        with as_user(owner):
+            _run_inner()
+
+    def _run_inner() -> None:
         try:
-            _state["progress"].update(total=1, current=0, url=url)
+            st["progress"].update(total=1, current=0, url=url)
             res = webarticle.discover_parts(url)
-            _state["progress"].update(current=1, total=1)
-            _finish(result=res)
+            st["progress"].update(current=1, total=1)
+            _finish(st, result=res)
         except DownloaderError as e:
-            _finish(error=str(e)[:300])
+            _finish(st, error=str(e)[:300])
         except Exception as e:  # noqa: BLE001 — фон, поток не роняем
-            _finish(error=f"{type(e).__name__}: {e}"[:300])
+            _finish(st, error=f"{type(e).__name__}: {e}"[:300])
 
     threading.Thread(target=_run, daemon=True, name="web-discover").start()
     return {"status": "started", "kind": "discover"}
 
 
-def start_build(urls: list[str], title: str = "", author: str = "") -> dict:
+def start_build(urls: list[str], title: str = "", author: str = "", *, owner: str) -> dict:
     """Собрать книгу из списка ссылок и зарегистрировать её в библиотеке."""
-    busy = _begin("build")
+    busy = _begin("build", owner)
     if busy:
         return busy
+    st = _state_of(owner)
 
     def _run() -> None:
+        # Поток без контекста запроса: всё — от имени пользователя, начавшего задачу.
+        with as_user(owner):
+            _run_inner()
+
+    def _run_inner() -> None:
         def _progress(current: int, total: int, url: str) -> None:
-            _state["progress"].update(current=current, total=total, url=url)
+            st["progress"].update(current=current, total=total, url=url)
 
         try:
             result = webarticle.build_book(urls, title=title, author=author,
@@ -100,7 +129,7 @@ def start_build(urls: list[str], title: str = "", author: str = "") -> dict:
             with Session(engine) as session:
                 work = register_download(result, session)
                 extra = result.extra or {}
-                _finish(result={
+                _finish(st, result={
                     "work_id": work.id,
                     "title": work.title,
                     "author": work.author,
@@ -111,32 +140,38 @@ def start_build(urls: list[str], title: str = "", author: str = "") -> dict:
                     "warnings": (extra.get("warnings") or [])[:10],
                 })
         except DownloaderError as e:
-            _finish(error=str(e)[:300])
+            _finish(st, error=str(e)[:300])
         except Exception as e:  # noqa: BLE001
-            _finish(error=f"{type(e).__name__}: {e}"[:300])
+            _finish(st, error=f"{type(e).__name__}: {e}"[:300])
 
     threading.Thread(target=_run, daemon=True, name="web-build").start()
     return {"status": "started", "kind": "build", "total": len(urls)}
 
 
-def start_auto(url: str, title: str = "", author: str = "") -> dict:
+def start_auto(url: str, title: str = "", author: str = "", *, owner: str) -> dict:
     """Одна ссылка → готовая книга: сами находим части серии и собираем.
 
     Это режим «кинул ссылку и забыл» (Алиса, мобильный шэр): клиенту не нужно
     оркестрировать discover+build двумя вызовами и держать список ссылок.
     """
-    busy = _begin("auto")
+    busy = _begin("auto", owner)
     if busy:
         return busy
+    st = _state_of(owner)
 
     def _run() -> None:
+        # Поток без контекста запроса: всё — от имени пользователя, начавшего задачу.
+        with as_user(owner):
+            _run_inner()
+
+    def _run_inner() -> None:
         try:
-            _state["progress"].update(stage="discover", url=url, current=0, total=0)
+            st["progress"].update(stage="discover", url=url, current=0, total=0)
             found = webarticle.discover_parts(url)
             urls = [p["url"] for p in found.get("parts") or []] or [url]
 
             def _progress(current: int, total: int, u: str) -> None:
-                _state["progress"].update(current=current, total=total, url=u,
+                st["progress"].update(current=current, total=total, url=u,
                                           stage="download")
 
             result = webarticle.build_book(
@@ -146,7 +181,7 @@ def start_auto(url: str, title: str = "", author: str = "") -> dict:
             with Session(engine) as session:
                 work = register_download(result, session)
             extra = result.extra or {}
-            _finish(result={
+            _finish(st, result={
                 "work_id": work.id,
                 "title": work.title,
                 "author": work.author,
@@ -160,9 +195,9 @@ def start_auto(url: str, title: str = "", author: str = "") -> dict:
                 "warnings": (extra.get("warnings") or [])[:10],
             })
         except DownloaderError as e:
-            _finish(error=str(e)[:300])
+            _finish(st, error=str(e)[:300])
         except Exception as e:  # noqa: BLE001
-            _finish(error=f"{type(e).__name__}: {e}"[:300])
+            _finish(st, error=f"{type(e).__name__}: {e}"[:300])
 
     threading.Thread(target=_run, daemon=True, name="web-auto").start()
     return {"status": "started", "kind": "auto"}

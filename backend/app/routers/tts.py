@@ -1,16 +1,17 @@
 """TTS: Silero (ru) + edge-tts (en/uk). Кеш по sha1(voice|rate|text)."""
 from __future__ import annotations
 
-import anyio
 import hashlib
 import json
 import re
 
+import anyio
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from ..config import TTS_DIR
+from ..ratelimit import guest_limit
 
 router = APIRouter(prefix="/api/tts", tags=["tts"])
 
@@ -144,7 +145,7 @@ def voices() -> dict:
     return {"voices": items, "default": DEFAULT_VOICE}
 
 
-@router.post("/synth")
+@router.post("/synth", dependencies=[guest_limit("tts")])
 async def synth(body: SynthIn) -> dict:
     text = (body.text or "").strip()
     if not text:

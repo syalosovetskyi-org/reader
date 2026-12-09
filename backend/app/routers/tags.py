@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlmodel import Session, select
 
+from ..auth import request_user, require_owner
 from ..db.models import Tag, Work, WorkTag
 from ..db.session import get_session
 from ..tagging import desc
@@ -18,6 +19,8 @@ from ..tagging.vocab import VOCAB
 
 router = APIRouter(prefix="/api/tags", tags=["tags"])
 SessionDep = Annotated[Session, Depends(get_session)]
+# Теги — у каждого пользователя свои (Tag.owner); книги в счётчиках — тоже свои.
+# Пользователь — из контекста запроса (auth.request_user).
 _ORDER = {
     (group, name): i
     for i, (group, name) in enumerate(
@@ -29,15 +32,20 @@ _GENRE_GROUPS = {"Жанр", "Нон-фикшн", "IT: темы", "IT: язык�
 
 @router.get("")
 def list_tags(session: SessionDep) -> list[dict]:
+    user = request_user()
+    from ..tagging.store import ensure_vocab
+
+    ensure_vocab(session, user)
+    session.commit()
     counts = dict(
         session.exec(
             select(WorkTag.tag_id, func.count(WorkTag.work_id))
             .join(Work, Work.id == WorkTag.work_id)
-            .where(WorkTag.removed.is_(False), ~Work.hidden.is_(True))
+            .where(WorkTag.removed.is_(False), ~Work.hidden.is_(True), Work.owner == user)
             .group_by(WorkTag.tag_id)
         ).all()
     )
-    tags = session.exec(select(Tag).where(Tag.state == "active")).all()
+    tags = session.exec(select(Tag).where(Tag.state == "active", Tag.owner == user)).all()
     tags.sort(
         key=lambda t: (_ORDER.get((t.group, t.name), len(_ORDER)), t.group, t.name)
     )
@@ -47,22 +55,24 @@ def list_tags(session: SessionDep) -> list[dict]:
     ]
 
 
-def _proposal(session: Session, tag_id: int) -> Tag:
+def _proposal(session: Session, tag_id: int, user: str) -> Tag:
     tag = session.get(Tag, tag_id)
-    if tag is None or tag.state != "proposed":
+    if tag is None or tag.state != "proposed" or tag.owner != user:
         raise HTTPException(404, "proposal not found")
     return tag
 
 
 @router.get("/proposals")
 def list_proposals(session: SessionDep) -> list[dict]:
-    tags = session.exec(select(Tag).where(Tag.state == "proposed")).all()
+    user = request_user()
+    tags = session.exec(select(Tag).where(Tag.state == "proposed", Tag.owner == user)).all()
     books: dict[int, list[dict]] = {}
     rows = session.exec(
         select(WorkTag.tag_id, Work.id, Work.title)
         .join(Work, Work.id == WorkTag.work_id)
         .join(Tag, Tag.id == WorkTag.tag_id)
-        .where(Tag.state == "proposed", ~WorkTag.removed, ~Work.hidden.is_(True))
+        .where(Tag.state == "proposed", ~WorkTag.removed, ~Work.hidden.is_(True),
+               Tag.owner == user, Work.owner == user)
         .order_by(Work.id)
     ).all()
     counts = Counter()
@@ -86,7 +96,8 @@ def list_proposals(session: SessionDep) -> list[dict]:
 
 @router.post("/proposals/{tag_id}/approve")
 def approve_proposal(tag_id: int, session: SessionDep) -> dict:
-    tag = _proposal(session, tag_id)
+    user = request_user()
+    tag = _proposal(session, tag_id, user)
     tag.state = "active"
     session.add(tag)
     session.commit()
@@ -100,9 +111,10 @@ class MergeTagIn(BaseModel):
 
 @router.post("/proposals/{tag_id}/merge")
 def merge_proposal(tag_id: int, body: MergeTagIn, session: SessionDep) -> dict:
-    proposal = _proposal(session, tag_id)
+    user = request_user()
+    proposal = _proposal(session, tag_id, user)
     target = session.get(Tag, body.into_tag_id)
-    if target is None or target.state != "active":
+    if target is None or target.state != "active" or target.owner != user:
         raise HTTPException(404, "active target tag not found")
     synonyms = json.loads(target.synonyms)
     if proposal.name not in synonyms:
@@ -125,7 +137,8 @@ def merge_proposal(tag_id: int, body: MergeTagIn, session: SessionDep) -> dict:
 
 @router.post("/proposals/{tag_id}/reject")
 def reject_proposal(tag_id: int, session: SessionDep) -> dict:
-    proposal = _proposal(session, tag_id)
+    user = request_user()
+    proposal = _proposal(session, tag_id, user)
     for row in session.exec(select(WorkTag).where(WorkTag.tag_id == tag_id)).all():
         session.delete(row)
     proposal.state = "rejected"
@@ -136,24 +149,26 @@ def reject_proposal(tag_id: int, session: SessionDep) -> dict:
 
 @router.get("/progress")
 def tagging_progress(session: SessionDep) -> dict:
+    user = request_user()
     total = session.exec(
-        select(func.count()).select_from(Work).where(~Work.hidden.is_(True))
+        select(func.count()).select_from(Work).where(~Work.hidden.is_(True), Work.owner == user)
     ).one()
     tagged = session.exec(
         select(func.count(func.distinct(WorkTag.work_id)))
         .join(Work, Work.id == WorkTag.work_id)
         .join(Tag, Tag.id == WorkTag.tag_id)
-        .where(~Work.hidden.is_(True), ~WorkTag.removed, Tag.state == "active")
+        .where(~Work.hidden.is_(True), ~WorkTag.removed, Tag.state == "active",
+               Work.owner == user)
     ).one()
     steps = dict(
         session.exec(
             select(Work.tag_step, func.count())
-            .where(~Work.hidden.is_(True))
+            .where(~Work.hidden.is_(True), Work.owner == user)
             .group_by(Work.tag_step)
         ).all()
     )
     pending = session.exec(
-        select(func.count()).select_from(Tag).where(Tag.state == "proposed")
+        select(func.count()).select_from(Tag).where(Tag.state == "proposed", Tag.owner == user)
     ).one()
     return {
         "total": total,
@@ -162,13 +177,13 @@ def tagging_progress(session: SessionDep) -> dict:
             name: steps.get(step, 0)
             for step, name in enumerate(("meta", "desc", "search", "read"), start=1)
         },
-        "queued": desc.queued_count(session),
+        "queued": desc.queued_count(session, owner=user),
         "pending_proposals": pending,
         "running": desc.is_running(),
     }
 
 
-@router.post("/run")
+@router.post("/run", dependencies=[Depends(require_owner)])
 def run_tagging(
     session: SessionDep,
     step: Annotated[int, Query(ge=2, le=2)] = 2,
@@ -178,7 +193,8 @@ def run_tagging(
     return {"started": desc.start_desc_batch(limit), "queued": queued}
 
 
-@router.post("/backfill")
+# Массовый перескан всех книг (всех пользователей) — глобальная операция.
+@router.post("/backfill", dependencies=[Depends(require_owner)])
 def backfill_tags(session: SessionDep, dry_run: bool = True) -> dict:
     """Статистика кандидатов шага 1; dry_run даже не flush-ит сессию."""
     stats = {

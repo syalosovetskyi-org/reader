@@ -8,16 +8,37 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import Request, APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlmodel import Session
 
 from .. import booktoc, chapterdates, config, covers, imagegen, manual_cover
+from ..auth import as_user, owned_work, request_user
 from ..db.models import Work
 from ..db.session import get_session
+from ..ratelimit import guest_limit
 
 router = APIRouter(prefix="/api/reader", tags=["reader"])
+
+
+def _ensure_owned(work_id: int, user: str, detail: str = "книги нет") -> None:
+    """Книга пользователя, иначе 404 (serg/tasks#3615). Файлы на диске общие
+    (по SHA-1), поэтому доступ к файлу, обложке, пакету текста и превью — только
+    через книгу вошедшего пользователя. Своя короткая сессия: обработчики ниже
+    держат коннект БД минимально (см. get_book_file)."""
+    from ..db.session import engine
+
+    with Session(engine) as session:
+        owned_work(session, work_id, user, detail)
 
 log = logging.getLogger("reader.cover")
 
@@ -58,7 +79,10 @@ def _bg_generate(work_id: int) -> None:
         from ..db.session import engine
 
         with Session(engine) as session:
-            _generate_and_persist(work_id, session, force=False)
+            # Пул без контекста запроса — от имени владельца книги (#3615).
+            w = session.get(Work, work_id)
+            with as_user(w.owner if w else None):
+                _generate_and_persist(work_id, session, force=False)
     except Exception as e:  # noqa: BLE001
         log.warning("Фоновая генерация обложки work=%s упала: %s", work_id, e)
     finally:
@@ -126,8 +150,9 @@ def _try_real_cover(work: Work) -> tuple[Path | None, str]:
         if c:
             return c, "embedded"
     if work.source_url:
+        # Файл — свой у книги (cover_key), не общий <sha1> (serg/tasks#3615).
         c = covers.fetch_source_cover(
-            work.source_url, work.sha1, work.title, work.author
+            work.source_url, covers.cover_key(work), work.title, work.author
         )
         if c:
             return c, "source"
@@ -143,10 +168,7 @@ def _try_real_cover(work: Work) -> tuple[Path | None, str]:
             except Exception:  # noqa: BLE001
                 pdf = None
         if pdf and Path(pdf).exists():
-            sha = work.sha1 or (
-                f"cal{work.calibre_id}" if work.calibre_id else f"w{work.id}"
-            )
-            c = covers.extract_pdf_cover(pdf, sha)
+            c = covers.extract_pdf_cover(pdf, covers.cover_key(work))
             if c:
                 return c, "pdf"
     return None, ""
@@ -200,7 +222,8 @@ def _generate_and_persist(
         )
         try:
             path = covers.generate_cover(
-                _meta_of(work), work.sha1, salt=salt, provider=provider
+                _meta_of(work), work.sha1, salt=salt, provider=provider,
+                key=covers.cover_key(work),
             )
         except Exception as e:  # noqa: BLE001
             log.warning("Генерация обложки work=%s упала: %s", work_id, e)
@@ -318,13 +341,15 @@ def _thumb(src: Path, width: int) -> Path | None:
 
 
 @router.get("/{work_id}/pdf-crop")
-def get_pdf_crop(request: Request, work_id: int, session: Session = Depends(get_session)):
-    from .. import pdf_crop
+def get_pdf_crop(
+    request: Request, work_id: int, session: Session = Depends(get_session),
+):
+    user = request_user()
     from fastapi.responses import JSONResponse
 
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "книга не найдена")
+    from .. import pdf_crop
+
+    work = owned_work(session, work_id, user, "книга не найдена")
     if work.file_format != "pdf" or not work.file_path:
         raise HTTPException(400, "обрезка доступна только для PDF")
     path = Path(work.file_path)
@@ -344,7 +369,7 @@ def get_pdf_crop(request: Request, work_id: int, session: Session = Depends(get_
 @router.head("/{work_id}/file")
 @router.get("/{work_id}/file")
 def get_book_file(
-    request: Request, work_id: int, original: bool = False, fmt: str = ""
+    request: Request, work_id: int, original: bool = False, fmt: str = "",
 ) -> Response:
     """Бинарь книги (EPUB/FB2). foliate-js грузит и рендерит его на клиенте.
 
@@ -356,13 +381,12 @@ def get_book_file(
     Коннект БД держится только на чтение метаданных; сама докачка из Calibre
     (до 180с) идёт БЕЗ занятого коннекта — иначе параллельные открытия забивали
     пул и книга «висла, срабатывала со второй попытки»."""
+    user = request_user()
     from ..db.session import engine
 
     original = original or bool(fmt and fmt != "epub")
     with Session(engine) as session:
-        work = session.get(Work, work_id)
-        if not work:
-            raise HTTPException(404, "книги нет")
+        work = owned_work(session, work_id, user, "книги нет")
         is_calibre_link = work.site == "calibre" and not work.file_path
         file_path = work.file_path
         file_format = work.file_format
@@ -484,13 +508,18 @@ def _resume_path(work_id: int, fmt: str) -> Path:
 
 
 @router.get("/{work_id}/resume-text")
-def get_resume_text(work_id: int, background_tasks: BackgroundTasks, fmt: str = ""):
+def get_resume_text(
+    work_id: int, background_tasks: BackgroundTasks, fmt: str = "",
+):
+    user = request_user()
     from sqlmodel import select
+
     from .. import resume_text
     from ..db.models import Progress
     from ..db.session import engine
 
     try:
+        _ensure_owned(work_id, user)
         path = _resume_path(work_id, fmt)
         revision = _path_sha1(path)
         with Session(engine) as session:
@@ -530,15 +559,16 @@ def get_resume_text(work_id: int, background_tasks: BackgroundTasks, fmt: str = 
 
 
 @router.get("/{work_id}/text-pack")
-def get_text_pack(request: Request, work_id: int, fmt: str = ""):
+def get_text_pack(
+    request: Request, work_id: int, fmt: str = ""
+):
+    user = request_user()
     from .. import text_pack
     from ..db.session import engine
 
     try:
         with Session(engine) as session:
-            work = session.get(Work, work_id)
-            if not work:
-                raise HTTPException(404, "книги нет")
+            work = owned_work(session, work_id, user, "книги нет")
             if work.write_status == "wip":
                 raise HTTPException(404, "книга пишется: поиск по главам")
         path, actual = _book_path(work_id, fmt)
@@ -564,12 +594,17 @@ def get_text_pack(request: Request, work_id: int, fmt: str = ""):
 
 
 @router.get("/{work_id}/asset")
-def get_book_asset(request: Request, work_id: int, path: str, fmt: str = "", rev: str = ""):
+def get_book_asset(
+    request: Request, work_id: int, path: str, fmt: str = "", rev: str = "",
+):
+    user = request_user()
     import mimetypes
     from zipfile import ZipFile
+
     from ..resume_text import resource_path
 
     try:
+        _ensure_owned(work_id, user)
         book_path = _resume_path(work_id, fmt)
         if rev and rev != _path_sha1(book_path):
             raise HTTPException(409, "файл книги изменился: откройте книгу заново")
@@ -642,11 +677,15 @@ def _attach_dates(work_id: int, items: list[dict]) -> tuple[list[dict], int]:
     return items, dated
 
 
-def _schedule_dates(work_id: int) -> None:
-    """Фоново собрать даты глав, чтобы к следующему открытию они были."""
+def _schedule_dates(work_id: int, owner: str) -> None:
+    """Фоново собрать даты глав, чтобы к следующему открытию они были.
+
+    Пул не наследует contextvar запроса — задача идёт явно от имени владельца
+    книги (serg/tasks#3615), а не владельца библиотеки по умолчанию."""
     def run() -> None:
         try:
-            chapterdates.fetch_for_work(work_id)
+            with as_user(owner):
+                chapterdates.fetch_for_work(work_id)
         except Exception:  # noqa: BLE001 — фон: молча падать нельзя
             log.exception("сбор дат глав %s сорвался", work_id)
 
@@ -654,7 +693,9 @@ def _schedule_dates(work_id: int) -> None:
 
 
 @router.get("/{work_id}/toc")
-async def get_toc(work_id: int, refresh: bool = False) -> dict:
+async def get_toc(
+    work_id: int, refresh: bool = False
+) -> dict:
     """Оглавление книги для страницы книги (serg/tasks#1077) с датами глав (#1080).
 
     Разбор файла (zip + XML) блокирующий, а книга бывает толстой — уводим в
@@ -663,6 +704,8 @@ async def get_toc(work_id: int, refresh: bool = False) -> dict:
     этом фронту — отдавать оглавление с задержкой на сетевой запрос к сайту
     нельзя.
     """
+    user = request_user()
+    await run_in_threadpool(_ensure_owned, work_id, user)
     path, fmt = await run_in_threadpool(_book_path, work_id)
     items = await run_in_threadpool(booktoc.toc_for, work_id, path, fmt)
     items, dated = await run_in_threadpool(_attach_dates, work_id, items)
@@ -675,7 +718,7 @@ async def get_toc(work_id: int, refresh: bool = False) -> dict:
             work = session.get(Work, work_id)
             has_source = bool(work and work.source_url)
         if has_source:
-            _schedule_dates(work_id)
+            _schedule_dates(work_id, user)
             pending = True
 
     return {
@@ -696,12 +739,11 @@ def get_cover(work_id: int, w: int = 0) -> FileResponse:
 
     Коннект БД держится только на чтение метаданных; сетевой запрос обложки из
     Calibre идёт без него (см. get_book_file)."""
+    user = request_user()
     from ..db.session import engine
 
     with Session(engine) as session:
-        work = session.get(Work, work_id)
-        if not work:
-            raise HTTPException(404, "книги нет")
+        work = owned_work(session, work_id, user, "книги нет")
         path = _usable_cover(work)
         if path:
             return _serve(_thumb(path, w) or path, work.sha1)
@@ -754,17 +796,30 @@ def _store_manual_cover(work_id: int, data: bytes, *, allow_gif: bool = False) -
             if str(dest) != old:  # новый файл без записи в БД — мусор
                 dest.unlink(missing_ok=True)
             raise
-        manual_cover.discard_old(old, dest)
+        # Ручной файл именуется по содержимому: та же картинка у книги другого
+        # пользователя — тот же файл. Чужой не удаляем (serg/tasks#3615).
+        from sqlmodel import select
+
+        if old and session.exec(
+            select(Work.id).where(Work.cover_path == old, Work.id != work_id)
+        ).first() is None:
+            manual_cover.discard_old(old, dest)
+        elif old:
+            log.info("обложка %s: прежний файл %s нужен другой книге — не удаляю", work_id, old)
         return {"ok": True, "cover_v": int(dest.stat().st_mtime), "cover_source": "manual"}
 
 
 @router.post("/{work_id}/cover/upload")
-async def upload_cover(work_id: int, file: UploadFile = File(...)) -> dict:
+async def upload_cover(
+    work_id: int, file: UploadFile = File(...)
+) -> dict:
     """Обложка из файла с устройства (кнопка «Загрузить обложку»).
 
     JPEG/PNG/WebP до 10 МБ, тип определяется по содержимому. Читаем не больше
     лимита + 1 байт: клиенту, приславшему гигабайт, память сервиса не отдаём.
     """
+    user = request_user()
+    await run_in_threadpool(_ensure_owned, work_id, user)
     chunks: list[bytes] = []
     size = 0
     while chunk := await file.read(1 << 20):
@@ -782,16 +837,16 @@ def copy_cover_from(work_id: int, src_id: int) -> dict:
     Копируется ФАЙЛ: у книги появляется своя обложка, а исходная книга не меняется.
     Источник должен иметь настоящую обложку — ту же, что показывает /cover.
     """
+    user = request_user()
     from ..db.session import engine
 
     if work_id == src_id:
         raise HTTPException(400, "нельзя взять обложку у самой этой книги")
     with Session(engine) as session:
-        if not session.get(Work, work_id):
-            raise HTTPException(404, "книги нет")
-        src = session.get(Work, src_id)
-        if not src:
-            raise HTTPException(404, "книга-источник не найдена")
+        owned_work(session, work_id, user, "книги нет")
+        # Источник — тоже своя книга: чужая обложка не копируется (и её
+        # существование не подтверждается).
+        src = owned_work(session, src_id, user, "книга-источник не найдена")
         path = _usable_cover(src)
         is_calibre = src.site == "calibre" and bool(src.calibre_id)
     if not path and is_calibre:
@@ -809,7 +864,7 @@ def copy_cover_from(work_id: int, src_id: int) -> dict:
     return _store_manual_cover(work_id, data, allow_gif=True)
 
 
-@router.post("/{work_id}/cover/generate")
+@router.post("/{work_id}/cover/generate", dependencies=[guest_limit("cover")])
 def regenerate_cover(
     work_id: int,
     force: bool = True,
@@ -819,9 +874,8 @@ def regenerate_cover(
     """Принудительно сгенерировать/переснять обложку ИИ (кнопка на странице
     книги). force=1 игнорит существующую/gen_failed и рисует заново. provider=comfy
     — явно попросить FLUX (если ComfyUI доступен)."""
-    work = session.get(Work, work_id)
-    if not work:
-        raise HTTPException(404, "книги нет")
+    user = request_user()
+    owned_work(session, work_id, user, "книги нет")
     path = _generate_and_persist(work_id, session, force=force, provider=provider)
     if not path:
         raise HTTPException(502, "не удалось сгенерировать обложку")

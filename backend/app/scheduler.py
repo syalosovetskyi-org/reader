@@ -18,16 +18,20 @@ from .config import (
     READERA_BACKUP_REMOTE,
     READERA_SYNC_INTERVAL_MIN,
 )
+from .auth import as_user, owner_email
 from .db.session import engine
 
 log = logging.getLogger("reader.scheduler")
+# Задачи планировщика идут вне запроса. Хозяйство владельца (ReadEra, каталог
+# Calibre, перевод документации) — от его имени (as_user); подписки монитор и фиды
+# обходят от имени владельца каждой подписки сами (serg/tasks#3615).
 _scheduler: BackgroundScheduler | None = None
 
 
 def _readera_import_job() -> None:
     from ..readera import sync
     try:
-        with Session(engine) as session:
+        with as_user(owner_email()), Session(engine) as session:
             res = sync.import_progress(session)
         log.info("ReadEra auto-import: %s", res)
     except Exception as e:  # noqa: BLE001 — фон, не роняем планировщик
@@ -56,7 +60,7 @@ def _monitor_job() -> None:
     try:
         from ..downloaders import pythondocs_ru
 
-        with Session(engine) as session:
+        with as_user(owner_email()), Session(engine) as session:
             res = pythondocs_ru.maybe_seed(session)
         if res:
             log.info("pythondocs ru seed: %s", res)
@@ -72,8 +76,8 @@ def _calibre_sync_job() -> None:
     # только ручной (POST /api/library/maintenance) → дубли копились.
     from ..calibre import sync as csync
     try:
-        with Session(engine) as session:
-            res = csync.sync_catalog(session)
+        with as_user(owner_email()), Session(engine) as session:
+            res = csync.sync_catalog(session, owner=owner_email())
         log.info("Calibre catalog sync: %s", res)
     except Exception as e:  # noqa: BLE001
         log.warning("Calibre catalog sync failed: %s", e)

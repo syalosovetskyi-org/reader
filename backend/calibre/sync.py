@@ -121,27 +121,39 @@ def merge_work(session: Session, keep: Work, drop: Work) -> None:
     old = drop.file_path
     merge_work_tags(session, keep, drop)
     session.delete(drop)
-    if old and old != keep.file_path and os.path.exists(old):
-        try:
-            os.remove(old)
-        except OSError:
-            pass
+    if old and old != keep.file_path:
+        # Файл общий по SHA-1: у книги другого пользователя он может быть тем же
+        # (serg/tasks#3615) — удаляем, только если больше никому не нужен.
+        from ..app.routers.library import remove_unreferenced
+
+        session.flush()
+        remove_unreferenced(session, old, "файл слитой книги", drop.id)
 
 
 # ----------------------- миграция локальных копий -> ссылки -----------------------
 
 
-def migrate_local_to_refs(session: Session, dry_run: bool = True) -> dict:
+def migrate_local_to_refs(
+    session: Session, dry_run: bool = True, owner: str | None = None
+) -> dict:
+    """Перевести локальные копии владельца на ссылки Calibre (только его книги,
+    serg/tasks#3615: Calibre — хозяйство владельца)."""
+    from ..app.auth import owner_email
+
     if not client.http_mode():
         return {"status": "skipped", "reason": "not http mode"}
+    owner = owner or owner_email()
     by_ta, by_t = _catalog_maps()
 
-    locals_ = [w for w in session.exec(select(Work)).all() if w.file_path]
+    locals_ = [w for w in session.exec(select(Work).where(Work.owner == owner)).all()
+               if w.file_path]
     assigned: dict[
         int, Work
     ] = {}  # calibre_id -> уже назначенный ref (в этой миграции)
     # уже существующие валидные ref (без файла)
-    for w in session.exec(select(Work).where(Work.site == "calibre")).all():
+    for w in session.exec(
+        select(Work).where(Work.site == "calibre", Work.owner == owner)
+    ).all():
         if not w.file_path and w.calibre_id is not None:
             assigned[w.calibre_id] = w
 
@@ -208,17 +220,24 @@ def migrate_local_to_refs(session: Session, dry_run: bool = True) -> dict:
 # ----------------------- полный catalog-sync -----------------------
 
 
-def sync_catalog(session: Session) -> dict:
-    """Upsert Work-ссылки по всем книгам Calibre (site=calibre). Идемпотентно."""
+def sync_catalog(session: Session, owner: str | None = None) -> dict:
+    """Upsert Work-ссылки по всем книгам Calibre (site=calibre). Идемпотентно.
+
+    Ссылки ложатся в библиотеку владельца (serg/tasks#3615); книги других
+    пользователей синк не трогает и не привязывает.
+    """
     if not client.http_mode():
         return {"status": "skipped", "reason": "not http mode"}
     from ..app import book_identity as bi
+    from ..app.auth import owner_email
+
+    owner = owner or owner_email()
 
     # calibre_id может «переехать» на не-calibre работу при дедупе — матчимся
     # по нему среди ВСЕХ работ, иначе синк пересоздавал бы удалённый дубль.
     existing: dict[int, Work] = {}
     by_title: dict[tuple, list[Work]] = {}
-    for w in session.exec(select(Work)).all():
+    for w in session.exec(select(Work).where(Work.owner == owner)).all():
         if w.calibre_id is not None:
             existing[w.calibre_id] = w
         by_title.setdefault(bi._title_key(w.title), []).append(w)
@@ -230,7 +249,7 @@ def sync_catalog(session: Session) -> dict:
     # совпадает с services._norm, которым delete_work писал title_norm/author_norm.
     bl_pairs = {
         (bl.title_norm, bl.author_norm)
-        for bl in session.exec(select(Blacklist)).all()
+        for bl in session.exec(select(Blacklist).where(Blacklist.owner == owner)).all()
         if bl.title_norm
     }
 
@@ -275,6 +294,7 @@ def sync_catalog(session: Session) -> dict:
                 updated += 1
                 continue
             w = Work(
+                owner=owner,
                 title=b["title"],
                 author=b["authors"],
                 site="calibre",
@@ -424,6 +444,21 @@ def _download_lock(calibre_id: int) -> threading.Lock:
         return _download_locks.setdefault(calibre_id, threading.Lock())
 
 
+def _calibre_open_to(work: Work) -> bool:
+    """Тянуть файл/обложку из Calibre владельца — только для книги того, кому
+    Calibre открыт (serg/tasks#3615). Иначе книга-ссылка у постороннего (заведённая
+    до закрытия импорта или подсунутая calibre_id) открыла бы любую книгу Calibre."""
+    from ..app.auth import calibre_allowed
+
+    if calibre_allowed(work.owner):
+        return True
+    log.warning(
+        "Calibre закрыт пользователю %s — книга %s (calibre_id=%s) не скачивается",
+        work.owner, work.id, work.calibre_id,
+    )
+    return False
+
+
 def ensure_cached(work_id: int) -> Path | None:
     """Гарантировать локальный файл calibre-книги в кэше (скачать при отсутствии).
     Возвращает путь или None. Кэш вытесняемый — книга остаётся в Calibre.
@@ -443,6 +478,8 @@ def ensure_cached(work_id: int) -> Path | None:
             or not work.calibre_id
             or not client.http_mode()
         ):
+            return None
+        if not _calibre_open_to(work):
             return None
         calibre_id = work.calibre_id
         fmt = (work.file_format or "epub").lower()
@@ -515,9 +552,12 @@ def ensure_cover(work_id: int) -> Path | None:
                     Path(work.cover_path).read_bytes(), check_aspect=True
                 ):
                     return Path(work.cover_path)
-            except OSError:
-                pass
+            except OSError as e:
+                # Файл не прочитался — берём обложку из Calibre заново (ниже).
+                log.warning("Обложка %s книги %s не читается: %s", work.cover_path, work_id, e)
         if work.site != "calibre" or not work.calibre_id or not client.http_mode():
+            return None
+        if not _calibre_open_to(work):
             return None
         calibre_id = work.calibre_id
 

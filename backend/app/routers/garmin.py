@@ -1,12 +1,12 @@
 """POST /api/garmin/weight — вызывается HA automation при новом взвешивании."""
 from __future__ import annotations
 
-import sys
 import os
+import sys
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Header
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/garmin", tags=["garmin"])
