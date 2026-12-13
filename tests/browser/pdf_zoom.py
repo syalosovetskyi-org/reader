@@ -58,6 +58,7 @@ GEOM = """async () => {
   const box = f.getBoundingClientRect(), host = r.getBoundingClientRect()
   return { w: box.width, h: box.height, left: box.left - host.left, view: r.clientWidth, viewH: r.clientHeight,
            scrollW: r.scrollWidth, scrollLeft: r.scrollLeft, scale: r.currentScale,
+           hbar: r.offsetHeight - r.clientHeight - r.clientTop - parseFloat(getComputedStyle(r).borderBottomWidth),
            index: r.index, label: document.querySelector('#pdf-zoom-val').textContent,
            shown: !document.querySelector('#pdf-zoom').hidden, page: v.lastLocation?.section?.current,
            frac: v.lastLocation?.fraction }
@@ -96,9 +97,10 @@ async def main():
     async with async_playwright() as p:
         browser = await p.chromium.launch(args=['--no-sandbox'])
 
-        async def run(flow, phone=False):
+        async def run(flow, phone=False, dpr=1):
             ctx = await browser.new_context(viewport={'width': 412, 'height': 800} if phone else {'width': 1600, 'height': 900},
-                                            service_workers='block', is_mobile=phone, has_touch=phone)
+                                            service_workers='block', is_mobile=phone, has_touch=phone,
+                                            device_scale_factor=dpr)
             await ctx.add_init_script(PREFS % flow)
 
             async def api(route):
@@ -146,6 +148,14 @@ async def main():
         assert g['shown'] and g['label'] == 'По ширине', g
         assert abs(g['w'] - g['view']) < 2, g
         report['1_default_fit_width'] = True; print('1_default_fit_width', flush=True)
+
+        # Дробный devicePixelRatio (ProArt, 2.5): страница по ширине не должна
+        # давать пустую горизонтальную полосу прокрутки (serg/tasks#3712).
+        ctx2, page2 = await run('scrolled', dpr=2.5)
+        g2 = await geom(page2)
+        assert g2['label'] == 'По ширине' and g2['hbar'] < 1, ('лишняя горизонтальная полоса', g2)
+        await ctx2.close()
+        report['1b_fit_width_no_hbar_dpr25'] = True; print('1b_fit_width_no_hbar_dpr25', flush=True)
 
         # уходим на середину 4-й страницы, чтобы проверять, что место держится
         await page.evaluate("async () => { const v = (await import('/js/core/state.js')).view; await v.renderer.goTo({ index: 3, anchor: 0.5 }) }")

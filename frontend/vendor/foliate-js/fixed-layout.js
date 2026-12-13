@@ -489,7 +489,7 @@ export class FixedLayout extends HTMLElement {
         this.#index = -1
         this.#position = position
         if (!this.scrolled) {
-            this.style.display = ''; this.scrollTop = 0
+            this.style.display = ''; this.style.overflowX = ''; this.scrollTop = 0
             const spread = this.getSpreadOf(this.book.sections[position.index])
             await this.goToSpread(spread.index, spread.side, 'flow')
             return
@@ -552,6 +552,12 @@ export class FixedLayout extends HTMLElement {
         })
         const sw = stripWidth > viewWidth ? `${stripWidth}px` : ''
         if (this.#strip.style.width !== sw) this.#strip.style.width = sw
+        // Страница по ширине окна при дробном devicePixelRatio (2.5 и т.п.)
+        // округляется до физических пикселей и вылезает на долю пикселя —
+        // Chrome рисует пустую горизонтальную полосу. Прокрутка вбок нужна
+        // только когда страница действительно шире окна (увеличение).
+        const ox = stripWidth > viewWidth ? '' : 'hidden'
+        if (this.style.overflowX !== ox) this.style.overflowX = ox
         this.#stripHeight = this.#heights.reduce((a, b) => a + b, 0)
         this.#place()
         // Масштаб поменяли — страница шире окна встаёт по центру, а не прижатой влево.
