@@ -192,6 +192,7 @@ export function attachDoubleTapFullscreen(doc) {
     sx = t.clientX; sy = t.clientY; st = Date.now()
   }, { passive: true })
   doc.addEventListener('touchend', (ev) => {
+    if (ev.target.closest?.('a')) return
     const t = ev.changedTouches[0]
     const w = doc.documentElement?.clientWidth || doc.defaultView?.innerWidth || 0
     onTapEnd(t.clientX, t.clientY, sx, sy, st, w, doc.defaultView)

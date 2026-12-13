@@ -1,4 +1,5 @@
 import { deferRemoteImages } from './remote-images.js'
+import { linkifyDocument } from './reader-links.js'
 import { inlineImagesOnLoad } from './inline-images.js'
 import { captureAnchor } from './position.js'
 import { textPreview } from './resume-text.js'
@@ -311,6 +312,7 @@ export function scheduleResume(view, work, prefs, host, applyStyles, original = 
       worker.setAttribute('aria-hidden', 'true')
       Object.assign(worker.style, { width: `${host.clientWidth}px`, height: `${host.clientHeight}px` })
       document.body.append(worker)
+      worker.addEventListener('load', e => linkifyDocument(e.detail.doc))
       worker.addEventListener('load', inlineImagesOnLoad)
       // Reuse the parsed book, with a read-only lifetime. Loading a chapter may
       // share its blob URL, but this renderer must never unload/destroy live

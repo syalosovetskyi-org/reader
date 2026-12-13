@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 const handlers = {}
+const shell = 'reader-shell-v19'
 const entries = new Map()
 const removed = []
 let offline = false
@@ -16,8 +17,8 @@ const self = {
   addEventListener: (name, fn) => { handlers[name] = fn },
 }
 const context = vm.createContext({ self, URL, Response, setTimeout, clearTimeout,
-  caches: { open: async name => { assert.equal(name, 'reader-shell-v18'); return cache },
-    keys: async () => ['reader-shell-v12', 'reader-shell-v18', 'reader-books-v1', 'reader-recent-books-v1', 'reader-pdf-chunks-v1'],
+  caches: { open: async name => { assert.equal(name, shell); return cache },
+    keys: async () => ['reader-shell-v12', shell, 'reader-books-v1', 'reader-recent-books-v1', 'reader-pdf-chunks-v1'],
     delete: async name => removed.push(name) },
   fetch: async req => {
     if (offline) throw Error('нет сети')
@@ -36,6 +37,11 @@ async function request(path) {
     respondWith: promise => { response = promise } })
   return await response
 }
+const links = '/js/core/reader-links.js'
+const online = await request(links)
+offline = true
+assert.equal(await request(links), online)
+offline = false
 for (const module of ['pdf.mjs', 'pdf.worker.mjs', 'compat.mjs']) {
   const path = `/vendor/foliate-js/vendor/pdfjs/${module}?v=20261213-1`
   const fresh = await request(path)

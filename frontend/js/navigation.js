@@ -108,11 +108,25 @@ initTranslate()
 $('#tap-prev').addEventListener('click', goPrev)
 $('#tap-next').addEventListener('click', goNext)
 
+// Внутри iframe координаты относятся ко всей главе, включая скрытые страницы.
+function onEdgeClick(e) {
+  if (prefs.flow === 'scrolled' || e.defaultPrevented || !e.detail || e.target.closest?.('a, .tap-zone')) return
+  const doc = e.currentTarget.ownerDocument || e.currentTarget
+  if (doc.getSelection()?.isCollapsed === false) return
+  const frame = doc.defaultView.frameElement
+  const rect = frame?.getBoundingClientRect()
+  const x = frame ? rect.left + e.clientX * rect.width / frame.clientWidth : e.clientX
+  if (x < $('#tap-prev').getBoundingClientRect().right) goPrev()
+  else if (x > $('#tap-next').getBoundingClientRect().left) goNext()
+}
+$('#view-host').addEventListener('click', onEdgeClick)
+
 // Клавиатура: стрелки, PageUp/Down, Home/End, пробел и Enter (вниз; с Shift — вверх).
 function handleKey(e) {
   if ($('#reader').hidden || !view) return
   // В полях ввода (поиск, заметки) клавиши не перехватываем.
   const t = e.target
+  if (e.key === 'Enter' && t?.closest?.('a')) return
   if (t && (t.isContentEditable || /^(input|textarea|select)$/i.test(t.tagName || ''))) return
   const mods = { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey, alt: e.altKey, code: e.code }
   // F/А — полный экран; работает и при двух изданиях рядом.
@@ -185,6 +199,7 @@ export function attachKeysToDoc(e) {
     e.detail.doc.addEventListener('selectionchange', () => {
       const s = e.detail.doc.getSelection?.(); if (!s || s.isCollapsed) hideSelPopup()
     })
+    e.detail.doc.addEventListener('click', onEdgeClick)
     e.detail.doc.addEventListener('keydown', handleKey)
     e.detail.doc.addEventListener('wheel', (ev) => {
       if (view?.isFixedLayout && view.renderer?.scrolled) return
@@ -217,7 +232,7 @@ export function attachKeysToDoc(e) {
       const t = ev.changedTouches[0]; _sx = t.clientX; _sy = t.clientY; _st = Date.now(); _lastTY = t.clientY
     }, { passive: true })
     e.detail.doc.addEventListener('touchend', (ev) => {
-            if (!view || (view.isFixedLayout && view.renderer?.scrolled)) return
+      if (ev.target.closest?.('a') || !view || (view.isFixedLayout && view.renderer?.scrolled)) return
       // Щипок (масштаб PDF, js/pdf-zoom.js) — не свайп по страницам.
       if (ev.touches.length || Date.now() < (view.renderer?.pinchUntil || 0)) return
       const t = ev.changedTouches[0]
@@ -239,7 +254,7 @@ export function attachKeysToDoc(e) {
     }, { passive: true })
 
 
-  } catch {}
+  } catch (error) { console.error('Обработчики главы', error) }
 }
 $('#view-host').addEventListener('wheel', (e) => {
   if ($('#reader').hidden || !view || prefs.flow === 'scrolled') return

@@ -11,6 +11,7 @@
 //
 // Переход на другое издание — ОДНА функция openEdition(): её обернёт
 // navigate('edition', …) из serg/tasks#3239.
+import { attachReaderLinks } from './core/reader-links.js'
 import { $, escapeHtml, toast } from './core/dom.js'
 import { api } from './core/api.js'
 import { logErr } from './core/log.js'
@@ -376,6 +377,7 @@ async function loadHalf(i, ed, gen) {
   if (gen !== S.gen) return
   await v.open(new File([blob], `book.${fmt}`, { type: blob.type }))
   if (gen !== S.gen) return
+  attachReaderLinks(v, fmt)
   S.fmts[i] = fmt
   applyViewStyles(v, { work: ed, host })
   v.renderer.setAttribute('max-column-count', '1')
@@ -390,6 +392,7 @@ async function loadHalf(i, ed, gen) {
       doc.addEventListener(evName, () => { if (at() >= 0) setLead(at()) }, { passive: true })
     }
     doc.addEventListener('click', (ce) => {
+      if (ce.target.closest?.('a')) return
       const w = doc.documentElement?.clientWidth || 1
       const x = ce.clientX / w
       if (x > 0.25 && x < 0.75 && doc.getSelection?.().isCollapsed !== false) $('#split').classList.toggle('chrome-off')

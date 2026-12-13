@@ -13,7 +13,7 @@
    НЕ кэшируем: не-GET, кросс-ориджин (Google Fonts и т.п.), редиректы —
    в частности SSO-логин (302 наружу), иначе бы залипала страница входа. */
 
-const SHELL_CACHE = 'reader-shell-v18'
+const SHELL_CACHE = 'reader-shell-v19'
 const API_CACHE = 'reader-api-v1'
 const BOOKS_CACHE = 'reader-books-v1'      // ДОЛЖЕН совпадать с offline.js
 const KEEP = new Set([SHELL_CACHE, API_CACHE, BOOKS_CACHE, 'reader-recent-books-v1', 'reader-pdf-chunks-v1', 'reader-text-packs-v1'])
@@ -33,7 +33,7 @@ const FALLBACK_PRECACHE = [
   '/js/settings.js', '/js/tts.js', '/js/accounts.js', '/js/downloads.js',
   '/js/core/api.js', '/js/core/dom.js', '/js/core/state.js', '/js/core/prefs.js',
   '/js/core/recent-books.js', '/js/core/resume-cache.js', '/js/core/resume-text.js', '/js/core/log.js', '/js/core/offline.js', '/js/core/position.js',
-  '/js/core/locator.js', '/js/core/convert.js', '/js/core/inline-images.js',
+  '/js/core/locator.js', '/js/core/convert.js', '/js/core/inline-images.js', '/js/core/reader-links.js',
   '/js/core/fullscreen.js', '/js/core/menu-autohide.js', '/js/core/reader-url.js',
   '/js/core/book-range.js', '/js/core/remote-images.js',
   '/js/jumps.js', '/js/core/jump-stack.js', '/js/core/device.js', '/js/core/progress-sync.js',

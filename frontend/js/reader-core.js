@@ -1,4 +1,5 @@
 import { showPDFError } from './core/pdf-error.js'
+import { attachReaderLinks } from './core/reader-links.js'
 import { protectRemoteImages, restoreRemoteImages } from './core/remote-images.js'
 import { checkPDFResponse } from '../vendor/foliate-js/pdf-range.js'
 // Ядро читалки: открытие книги, релокейт/прогресс, стили книги, TOC.
@@ -495,6 +496,7 @@ async function openReaderImpl(work, opts = {}) {
   openedFile = file
   await readerView.open(file)
   if (!current()) { try { readerView.close() } catch {} readerView.book?.destroy?.(); return }
+  attachReaderLinks(view, fmt)
   const remoteImages = fmt !== 'pdf' && !view.isFixedLayout && protectRemoteImages(view.book)
   if (remoteImages) view.addEventListener('load', e => { if (e.detail?.doc) restoreRemoteImages(e.detail.doc) })
   navStack.length = 0
@@ -505,12 +507,13 @@ async function openReaderImpl(work, opts = {}) {
   view.addEventListener('load', (e) => {
     for (const ev of USER_INPUT) e.detail?.doc?.addEventListener(ev, releaseHold, { capture: true, passive: true })
   })
-  view.addEventListener('load', inlineImagesOnLoad)
+  if (fmt !== 'pdf') view.addEventListener('load', inlineImagesOnLoad)
   // Внутренняя ссылка (сноска pandoc и пр.): foliate сам сделал бы goTo, и
   // место ухода нигде не запоминалось. Отменяем его переход и идём сами,
   // через navigate — тогда «Назад» вернёт к тексту, а обратная ссылка из
   // сноски снимет запись, а не добавит новую.
   view.addEventListener('link', (e) => {
+    if (e.defaultPrevented) return
     e.preventDefault()
     const href = e.detail?.href
     if (!href) return
@@ -781,6 +784,7 @@ function bookCSS() {
       background: transparent !important; color: inherit !important;
     }
     a:link, a:visited { color: ${accent}; }
+    a[data-reader-autolink] { color: ${accent} !important; text-decoration: underline !important; }
     html, body { text-align: left !important; }
     p, li, blockquote, dd { line-height: 1.55; text-align: left !important; }
     img, svg image { filter: ${IMAGE_FILTER[isDark ? prefs.imageMode : 'original'] || IMAGE_FILTER.theme}; }

@@ -285,7 +285,14 @@ const nodeToParts = (node, offset, filter) => {
         .filter(x => x.index !== -1)
 }
 
-export const fromRange = (range, filter) => {
+// Treat reader-generated wrappers as adjacent text in the original book.
+const readerFilter = node => {
+    if (node.hasAttribute?.('data-reader-autolink')) return NodeFilter.FILTER_SKIP
+    if (node.hasAttribute?.('data-reader-inline')) return NodeFilter.FILTER_REJECT
+    return NodeFilter.FILTER_ACCEPT
+}
+
+export const fromRange = (range, filter = readerFilter) => {
     const { startContainer, startOffset, endContainer, endOffset } = range
     const start = nodeToParts(startContainer, startOffset, filter)
     if (range.collapsed) return toString([start])
@@ -293,7 +300,7 @@ export const fromRange = (range, filter) => {
     return buildRange([start], [end])
 }
 
-export const toRange = (doc, parts, filter) => {
+export const toRange = (doc, parts, filter = readerFilter) => {
     const startParts = collapse(parts)
     const endParts = collapse(parts, true)
 

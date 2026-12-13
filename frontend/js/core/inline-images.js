@@ -10,20 +10,18 @@
 
 // Расширения, которые считаем картинкой (в pathname, до query).
 const IMG_EXT = /\.(?:jpe?g|png|gif|webp|avif|bmp)$/i
-// Голый URL картинки в тексте.
-const URL_IMG_RE =
-  /https?:\/\/[^\s<>"']+\.(?:jpe?g|png|gif|webp|avif|bmp)(?:\?[^\s<>"']*)?/gi
-
 function isImageUrl(url) {
   try {
     return IMG_EXT.test(new URL(url, 'https://x/').pathname)
-  } catch {
+  } catch (error) {
+    console.warn('Некорректная ссылка на изображение', error)
     return false
   }
 }
 
 function makeImg(doc, url) {
   const img = doc.createElement('img')
+  img.dataset.readerInline = ''
   img.src = url
   img.loading = 'lazy'
   img.alt = ''
@@ -45,55 +43,8 @@ function inlineAnchorImages(doc) {
   }
 }
 
-// Голый URL картинки в текстовом узле → кликабельная ссылка + картинка.
-function inlineBareUrl(doc, node) {
-  const text = node.nodeValue
-  URL_IMG_RE.lastIndex = 0
-  if (!URL_IMG_RE.test(text)) return
-  URL_IMG_RE.lastIndex = 0
-
-  const frag = doc.createDocumentFragment()
-  let last = 0
-  let m
-  while ((m = URL_IMG_RE.exec(text))) {
-    const before = text.slice(last, m.index)
-    if (before) frag.appendChild(doc.createTextNode(before))
-    const a = doc.createElement('a')
-    a.href = m[0]
-    a.textContent = m[0]
-    a.target = '_blank'
-    a.rel = 'noopener noreferrer'
-    a.dataset.imgInlined = '1'
-    frag.appendChild(a)
-    frag.appendChild(makeImg(doc, m[0]))
-    last = m.index + m[0].length
-  }
-  const rest = text.slice(last)
-  if (rest) frag.appendChild(doc.createTextNode(rest))
-  node.parentNode?.replaceChild(frag, node)
-}
-
-function inlineImages(doc) {
-  inlineAnchorImages(doc)
-  // Текстовые узлы с голым URL картинки (вне ссылок — ссылки уже обработаны выше).
-  const walker = doc.createTreeWalker(
-    doc.body || doc.documentElement,
-    NodeFilter.SHOW_TEXT
-  )
-  const targets = []
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    if (!n.nodeValue || n.nodeValue.indexOf('http') < 0) continue
-    if (n.parentElement?.closest('a')) continue
-    targets.push(n)
-  }
-  for (const n of targets) inlineBareUrl(doc, n)
-}
-
-// Обработчик события `load` foliate-view.
+// Голые URL уже обёрнуты в <a> обработчиком reader-links.
 export function inlineImagesOnLoad(e) {
-  const doc = e?.detail?.doc
-  if (!doc) return
-  try {
-    inlineImages(doc)
-  } catch {}
+  const doc = e.detail?.doc
+  if (doc) inlineAnchorImages(doc)
 }
