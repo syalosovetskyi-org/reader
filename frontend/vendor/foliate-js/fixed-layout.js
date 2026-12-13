@@ -193,7 +193,9 @@ export class FixedLayout extends HTMLElement {
         const left = this.#left ?? {}
         const right = this.#center ?? this.#right ?? {}
         const target = side === 'left' ? left : right
-        const { width, height } = this.getBoundingClientRect()
+        // Внешний прямоугольник включает вертикальную полосу прокрутки.
+        // ResizeObserver повторит расчёт при изменении доступной ширины.
+        const width = this.clientWidth, height = this.clientHeight
         const portrait = this.spread !== 'both' && this.spread !== 'portrait'
             && height > width
         this.#portrait = portrait
@@ -585,7 +587,9 @@ export class FixedLayout extends HTMLElement {
                 if (generation !== this.#generation) { this.#release(frame); break }
                 this.#frames.set(index, frame)
                 this.#layoutStrip()
-                await frame.pending
+                // Превью уже видно. Вектор продолжает рисоваться, а лента
+                // может показать соседние страницы и принять новый переход.
+                if (!await frame.iframe.contentDocument?.pdfPreviewReady) await frame.pending
             }
         } catch (error) { console.error('PDF scroll:', error) }
     }

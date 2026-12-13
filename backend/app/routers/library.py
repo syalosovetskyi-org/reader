@@ -778,6 +778,10 @@ async def _import_one(
     if existing:
         return existing, False
     dest, _ = await anyio.to_thread.run_sync(import_file, path, sha1)
+    if fmt == "pdf":
+        from .. import pdf_pages
+
+        await anyio.to_thread.run_sync(pdf_pages.ensure, Path(dest), sha1)
     # Название и автор — из самого файла (serg/tasks#1055); имя файла — последний
     # запасной вариант. Разбор читает файл → в поток, а не в event loop; сбой не роняет загрузку.
     if job_id:

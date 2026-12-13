@@ -108,7 +108,11 @@ export function buildChapterMarks() {
       // превращается в частокол из десятков рисок вместо ориентиров.
       if (top && it.href) {
         let idx = null
-        try { idx = view.book.resolveHref(it.href)?.index } catch { idx = null }
+        // resolveHref в PDF может обходить дерево страниц по сети. Для
+        // отрисовки шкалы достаточно уже известных номеров.
+        try {
+          idx = view.book.getTOCIndex ? view.book.getTOCIndex(it.href) : view.book.resolveHref(it.href)?.index
+        } catch (error) { console.warn('Шкала: ссылка оглавления', it.href, error) }
         const f = typeof idx === 'number' ? fractions[idx] : null
         if (typeof f === 'number' && !seen.has(idx)) {
           seen.add(idx)

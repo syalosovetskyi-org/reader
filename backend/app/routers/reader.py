@@ -340,6 +340,90 @@ def _thumb(src: Path, width: int) -> Path | None:
         return None
 
 
+def _pdf_revision(work_id: int, sha1: str, *, with_position: bool = False) -> tuple[Path, str, float]:
+    from sqlmodel import select
+
+    from ..db.models import Progress
+    from ..db.session import engine
+
+    ratio = 0.0
+    with Session(engine) as session:
+        work = owned_work(session, work_id, request_user(), "книга не найдена")
+        if work.file_format != "pdf":
+            raise HTTPException(400, "страницы доступны только для PDF")
+        path = Path(work.file_path) if work.file_path else None
+        calibre = work.site == "calibre"
+        if with_position:
+            ratio = session.exec(select(Progress.ratio).where(Progress.work_id == work_id)).first() or 0
+    if not path and calibre:
+        from ...calibre import sync
+
+        path = sync.ensure_cached(work_id)
+    if not path or not path.is_file():
+        raise HTTPException(410, "файл книги отсутствует на диске")
+    revision = _path_sha1(path)
+    if sha1 and sha1 != revision:
+        raise HTTPException(409, "PDF изменился")
+    return path, revision, ratio
+
+
+def _page_headers(revision: str, pinned: bool, part: str) -> dict:
+    # URL без sha1 может указывать на другую редакцию при следующем открытии.
+    return {"ETag": f'"pdf-pages-v1-{revision}-{part}"', "X-Book-SHA1": revision,
+            "Cache-Control": "private, max-age=31536000, immutable" if pinned else "private, no-cache"}
+
+
+@router.get("/{work_id}/pdf-pages")
+def get_pdf_pages(request: Request, work_id: int, sha1: str = ""):
+    from .. import pdf_pages
+
+    path, revision, ratio = _pdf_revision(work_id, sha1, with_position=True)
+    result = pdf_pages.ensure(path, revision, ratio)
+    if result["status"] != "ready":
+        return JSONResponse(result, headers={"Cache-Control": "no-store",
+                                             "Retry-After": "3" if result["status"] == "pending" else "300"})
+    headers = _page_headers(revision, bool(sha1), "metadata")
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return JSONResponse(result, headers=headers)
+
+
+@router.get("/{work_id}/pdf-page/{n}.jpg")
+def get_pdf_preview(request: Request, work_id: int, n: int, sha1: str = ""):
+    from .. import pdf_pages, pdf_previews
+
+    path, revision, _ = _pdf_revision(work_id, sha1)
+    folder = pdf_pages.directory(revision)
+    if n < 1 or not (folder / f"{n}.pdf").is_file():
+        raise HTTPException(404, "страница не найдена")
+    status = pdf_previews.status(folder, n)
+    if status != "ready":
+        # После рестарта pages.json может уже лежать в HTTP-кэше клиента.
+        if status == "pending":
+            pdf_pages.ensure(path, revision)
+        return JSONResponse({"status": status, "page": n}, status_code=202 if status == "pending" else 503,
+                            headers={"Cache-Control": "no-store"})
+    headers = _page_headers(revision, bool(sha1), f"{n}.jpg")
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(folder / f"{n}.jpg", media_type="image/jpeg", headers=headers)
+
+
+@router.get("/{work_id}/pdf-page/{n}")
+def get_pdf_page(request: Request, work_id: int, n: int, sha1: str = ""):
+    """Номера страниц от единицы, как у qpdf."""
+    from .. import pdf_pages
+
+    _, revision, _ = _pdf_revision(work_id, sha1)
+    page = pdf_pages.directory(revision) / f"{n}.pdf"
+    if n < 1 or not page.is_file():
+        raise HTTPException(404, "страница не найдена")
+    headers = _page_headers(revision, bool(sha1), str(n))
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(page, media_type=_MEDIA["pdf"], headers=headers)
+
+
 @router.get("/{work_id}/pdf-crop")
 def get_pdf_crop(
     request: Request, work_id: int, session: Session = Depends(get_session),

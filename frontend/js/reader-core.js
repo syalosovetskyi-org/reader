@@ -424,7 +424,7 @@ async function openReaderImpl(work, opts = {}) {
       if (head.ok) {
         checkPDFResponse(head)
         if ((head.headers.get('X-Book-Format') || (epubReady && !opts.original ? 'epub' : work.file_format)) === 'pdf') {
-          rangeSource = { url, response: head, format: 'pdf',
+          rangeSource = { url, response: head, format: 'pdf', pagesURL: `/api/reader/${work.id}/pdf-pages`,
             sha1: head.headers.get('X-Book-SHA1') || '' }
           resp = head
         }
@@ -485,7 +485,7 @@ async function openReaderImpl(work, opts = {}) {
   const name = `book.${fmt}`
   const source = rangeSource || new File([blob], name, { type: blob.type })
   const file = fmt === 'pdf'
-    ? await (await import('../vendor/foliate-js/pdf.js?v=20261213-2')).makePDF(source)
+    ? await (await import('../vendor/foliate-js/pdf.js?v=20261213-4&defer')).makePDF(source)
     : rangeSource ? await makeEpubRange(rangeSource) : source
   if (!current()) { await file.destroy?.(); return }
   if (fmt === 'pdf') file.onPDFError = (error, context) => {
@@ -965,7 +965,7 @@ function buildTOC() {
         ev.preventDefault()
         // Уход по оглавлению — переход: откуда ушли, туда должно возвращать
         // «Назад» в тулбаре (serg/tasks#1078).
-        navigate('toc', () => (_isFirst ? view.goToFraction(0) : view.goTo(it.href)))
+        navigate('toc', () => (_isFirst && currentFormat !== 'pdf' ? view.goToFraction(0) : view.goTo(it.href)))
           .catch((e) => logErr('переход по оглавлению не удался', e))
         closePanels()
       })

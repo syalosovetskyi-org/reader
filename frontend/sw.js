@@ -221,7 +221,8 @@ self.addEventListener('fetch', (e) => {
   if (url.pathname.startsWith('/api/')) {
     // У пакетов свой LRU на 10 книг и ключ с SHA-1. Общий API-кэш создал бы
     // вторую, невытесняемую копию и мог бы вернуть чужую редакцию.
-    if (/^\/api\/reader\/\d+\/text-pack$/.test(url.pathname)) return
+    // У страниц PDF свой HTTP-кэш по sha1. Статусы подготовки не сохраняем.
+    if (/^\/api\/reader\/\d+\/(text-pack|pdf-pages|pdf-page\/\d+(?:\.jpg)?)$/.test(url.pathname)) return
     // Статусы фоновых заданий не кэшируем: кэшированный «done» прошлой
     // проверки выглядел бы как итог текущей, а «running» добавления книги при
     // сбое сети крутил бы ожидание вечно.
