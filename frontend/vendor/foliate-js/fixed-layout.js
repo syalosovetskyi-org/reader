@@ -75,7 +75,10 @@ export class FixedLayout extends HTMLElement {
     #zoomFrame(frame, doc, scale) {
         const p = frame.onZoom({ doc, scale })
         p?.catch?.(error => {
-            if (frame.iframe?.isConnected) console.warn('PDF: страница не перерисовалась под масштаб', scale, error)
+            if (!frame.iframe?.isConnected) return
+            const context = `страница ${Number(frame.iframe.dataset.index) + 1}, масштаб ${scale}`
+            if (this.book.onPDFError) this.book.onPDFError(error, context)
+            else console.error('PDF:', context, error)
         })
         return p
     }

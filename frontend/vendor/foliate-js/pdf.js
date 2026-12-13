@@ -1,10 +1,10 @@
 import { openPDFSource, CHUNK_SIZE, prefetchPages } from './pdf-range.js'
-import { unionBoxes, fullBox, darkTheme, imageBoxes, imageBlendDelta, imageModeBlend } from './pdf-appearance.js?v=20261019-1'
+import { unionBoxes, fullBox, darkTheme, applyTheme, imageBoxes, imageBlendDelta, imageModeBlend } from './pdf-appearance.js?v=20261213-1'
 const pdfjsPath = path => new URL(`vendor/pdfjs/${path}`, import.meta.url).toString()
 
 // Менять при обновлении PDF.js или compat, вместе с импортами compat.
-export const PDFJS_BUILD = '20261016-1'
-import './vendor/pdfjs/pdf.mjs?v=20261016-1'
+export const PDFJS_BUILD = '20261213-1'
+import './vendor/pdfjs/pdf.mjs?v=20261213-1'
 const pdfjsLib = globalThis.pdfjsLib
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsPath(`pdf.worker.mjs?v=${PDFJS_BUILD}`)
 
@@ -64,26 +64,7 @@ const render = async (page, doc, zoom, box, options) => {
             for (let y = Math.max(0, Math.floor(b.top)); y < Math.min(canvas.height, Math.ceil(b.bottom)); y++)
                 mask.fill(1, y * canvas.width + left, y * canvas.width + right)
         }
-        // Та же формула, что mapPixel, но без массивов на пиксель: на hi-DPI
-        // странице миллионы пикселей, и аллокации растягивали рендер до секунд.
-        const d = pixels.data, [br, bgc, bb] = colors.bg, [fr, fgc, fb] = colors.fg
-        for (let i = 0; i < d.length; i += 4) {
-            const r = d[i], g = d[i + 1], b = d[i + 2]
-            if (!dark) { d[i] = r * br / 255; d[i + 1] = g * bgc / 255; d[i + 2] = b * bb / 255; continue }
-            if (mask && mask[i >>> 2]) {
-                const light = (r * .2126 + g * .7152 + b * .0722) / 255
-                d[i] = br * light + fr * (1-light)
-                d[i+1] = bgc * light + fgc * (1-light)
-                d[i+2] = bb * light + fb * (1-light)
-                continue
-            }
-            const hi = r > g ? (r > b ? r : b) : (g > b ? g : b)
-            const lo = r < g ? (r < b ? r : b) : (g < b ? g : b)
-            const keep = hi ? Math.min(1, (hi - lo) / hi * 2) : 0, light = (hi + lo) / 510, k = 1 - keep
-            d[i] = keep * r + k * (fr * (1 - light) + br * light)
-            d[i + 1] = keep * g + k * (fgc * (1 - light) + bgc * light)
-            d[i + 2] = keep * b + k * (fb * (1 - light) + bb * light)
-        }
+        applyTheme(pixels.data, colors, mask)
         if (dark && boxes.length) {
             const overlay = doc.createElement('canvas')
             overlay.id = 'image-original'
@@ -236,8 +217,10 @@ const renderPage = async (page, getImageBlob, getBox = () => fullBox(), getOptio
         const key = JSON.stringify([scale, box, options])
         const previous = renders.get(doc)
         if (previous?.key === key) return previous.pending
-        const pending = (previous?.pending ?? Promise.resolve()).catch(() => {})
-            .then(() => render(page, doc, scale, box, options))
+        // Отказ прошлой попытки уже обрабатывает #zoomFrame. Новый масштаб
+        // должен отрисоваться и после ошибки предыдущего.
+        const draw = () => render(page, doc, scale, box, options)
+        const pending = previous ? previous.pending.then(draw, draw) : draw()
         const state = { key, pending }
         renders.set(doc, state)
         pending.catch(() => { if (renders.get(doc) === state) renders.delete(doc) })
@@ -260,28 +243,72 @@ export const makePDF = async file => {
     const rangeMode = typeof file === 'string' || !!file.url
     const source = rangeMode ? await openPDFSource(file, pdfjsLib) : null
     const transport = source?.transport ?? new pdfjsLib.PDFDataRangeTransport(file.size, [])
+    const book = { rendition: { layout: 'pre-paginated' }, rangeMode, rev: source?.rev }
+    // PDF.js снимает свой обработчик error после handshake. Владеем портом
+    // до закрытия книги, включая ошибки до первого ответа и после открытия.
+    const port = new Worker(pdfjsLib.GlobalWorkerOptions.workerSrc, { type: 'module' })
+    let worker, loading, pdf, details, outline, failure, destroyed = false
+    const release = () => {
+        port.terminate()
+        worker?.destroy()
+        transport.abort?.()
+    }
+    // После падения worker его незавершённые запросы уже не получат ответа.
+    // Удаляем обработчик при завершении, чтобы не удерживать все страницы.
+    const pending = new Set()
+    const withWorker = async operation => {
+        if (failure) throw failure
+        let cancel
+        const interrupted = new Promise((_, reject) => { cancel = reject })
+        pending.add(cancel)
+        try { return await Promise.race([operation(), interrupted]) }
+        finally { pending.delete(cancel) }
+    }
+    const fail = (error, context) => {
+        if (failure || destroyed) return
+        failure = new Error(`${context}: ${error?.message || error}`, { cause: error })
+        for (const cancel of pending) cancel(failure)
+        if (book.onPDFError) book.onPDFError(error, context)
+        else console.error('PDF:', context, error)
+        release()
+    }
+    port.onerror = event => fail(event.message || 'Не удалось загрузить pdf.worker.mjs', 'worker')
+    port.onmessageerror = () => fail('Ошибка передачи данных', 'worker')
+    // PDFWorker({ port }) считает порт сразу готовым. При top-level await
+    // worker может пропустить GetDocRequest до установки обработчиков.
+    // PDF.js отправляет ready после WorkerMessageHandler.setup().
+    const ready = Promise.withResolvers()
+    port.addEventListener('message', ({ data }) => {
+        if (data?.sourceName === 'worker' && data.targetName === 'main' && data.action === 'ready')
+            ready.resolve()
+        if (data?.pdfWorkerError) fail(new Error(data.pdfWorkerError), 'worker')
+    })
+    source?.onError(error => fail(error, 'загрузка данных'))
     if (!rangeMode) transport.requestDataRange = (begin, end) => {
         file.slice(begin, end).arrayBuffer().then(chunk => {
             transport.onDataRange(begin, chunk)
-        })
+        }).catch(error => fail(error, 'чтение файла'))
     }
-    const loading = pdfjsLib.getDocument({
-        disableAutoFetch: true, disableStream: true, rangeChunkSize: CHUNK_SIZE,
-        range: transport,
-        cMapUrl: pdfjsPath('cmaps/'),
-        standardFontDataUrl: pdfjsPath('standard_fonts/'),
-        isEvalSupported: false,
-    })
-    let readyBook
-    let rejectRange
-    const rangeError = new Promise((_, reject) => { rejectRange = reject })
-    source?.onError(error => { rejectRange(error); void loading.destroy().catch(() => {}); if (readyBook) readyBook.onPDFError?.(error) })
-    const pdf = await Promise.race([loading.promise, rangeError])
-
-    const book = { rendition: { layout: 'pre-paginated' }, rangeMode, rev: source?.rev }
-
-    readyBook = book
-    const { metadata, info } = await pdf.getMetadata() ?? {}
+    try {
+        const startup = setTimeout(() => fail('Нет ответа от pdf.worker.mjs при запуске', 'worker'), 60000)
+        try { await withWorker(() => ready.promise) }
+        finally { clearTimeout(startup) }
+        worker = new pdfjsLib.PDFWorker({ port })
+        loading = pdfjsLib.getDocument({
+            worker, disableAutoFetch: true, disableStream: true, rangeChunkSize: CHUNK_SIZE,
+            range: transport,
+            cMapUrl: pdfjsPath('cmaps/'),
+            standardFontDataUrl: pdfjsPath('standard_fonts/'),
+            isEvalSupported: false,
+        })
+        pdf = await withWorker(() => loading.promise)
+        details = await withWorker(() => pdf.getMetadata())
+        outline = await withWorker(() => pdf.getOutline())
+    } catch (error) {
+        if (!failure) release()
+        throw error
+    }
+    const { metadata, info } = details ?? {}
     // TODO: for better results, parse `metadata.getRaw()`
     book.metadata = {
         title: metadata?.get('dc:title') ?? info?.Title,
@@ -296,10 +323,9 @@ export const makePDF = async file => {
         rights: metadata?.get('dc:rights'),
     }
 
-    const outline = await pdf.getOutline()
     book.toc = outline?.map(makeTOCItem)
 
-    let options = {}, destroyed = false, common = null, cropTimer, cropLoading = false, cropReady = false
+    let options = {}, common = null, cropTimer, cropLoading = false, cropReady = false
     const pageBoxes = new Map()
     const asBox = b => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite)
         ? { left: b[0], top: b[1], right: b[2], bottom: b[3] } : null
@@ -321,14 +347,14 @@ export const makePDF = async file => {
                 cropReady = true
                 book.onPDFCropReady?.()
             }
-        } catch { /* Офлайн читаем без обрезки до следующего обращения. */ }
+        } catch (error) { console.warn('PDF: загрузка полей', error) }
         finally {
             cropLoading = false
             if (!destroyed && !cropReady && options.pdfCrop)
                 cropTimer = setTimeout(loadCrop, 3000)
         }
     }
-    let blend = 0, blendKey, imageMode
+    let blend = 1, blendKey, imageMode
     const imageDocs = new Set()
     const getImageBlend = () => blend
     const setImageBlend = value => {
@@ -342,7 +368,7 @@ export const makePDF = async file => {
         }
     }
     book.setPDFOptions = async value => {
-        const key = value.imageBookKey ? `reader.pdf-images.${value.imageBookKey}` : null
+        const key = value.imageBookKey ? `reader.pdf-images.v2.${value.imageBookKey}` : null
         if (key !== blendKey || imageMode !== value.imageMode) {
             const stored = key ? localStorage.getItem(key) : null
             blend = imageMode !== undefined && imageMode !== value.imageMode ? imageModeBlend(value.imageMode)
@@ -371,7 +397,7 @@ export const makePDF = async file => {
     const prepared = new Set()
     const idle = globalThis.requestIdleCallback ?? (fn => setTimeout(fn, 100))
     book.prefetch = indices => {
-        if (!rangeMode || destroyed) return
+        if (!rangeMode || destroyed || failure) return
         if (indices.length === activePages.length && indices.every((i, n) => i === activePages[n])) return
         activePages = indices
         ++prefetchGeneration
@@ -395,19 +421,26 @@ export const makePDF = async file => {
                         await new Promise(resolve => idle(resolve))
                     }
                 } while (!destroyed && generation !== prefetchGeneration)
-            } catch { /* Ошибку транспорта показывает основной путь чтения. */ }
+            } catch (error) { if (!destroyed) console.warn('PDF: предзагрузка', error) }
             finally { prefetchRunning = false }
         })
     }
+    const pageOperation = (index, operation) => async () => {
+        try { return await withWorker(operation) }
+        catch (error) {
+            if (!destroyed && !failure) book.onPDFError?.(error, `страница ${index + 1}`)
+            throw error
+        }
+    }
     book.sections = Array.from({ length: pdf.numPages }).map((_, i) => ({
         id: i,
-        getSize: async () => {
+        getSize: pageOperation(i, async () => {
             if (!dimensions.has(i)) dimensions.set(i, (await pdf.getPage(i + 1)).getViewport({ scale: 1 }))
             return sizeOf(i)
-        },
+        }),
         // После чтения метаданных размер доступен без асинхронной загрузки.
         getCachedSize: () => dimensions.has(i) ? sizeOf(i) : null,
-        load: async () => {
+        load: pageOperation(i, async () => {
             const cached = cache.get(i)
             if (cached) return cached
             dimensions.set(i, (await pdf.getPage(i + 1)).getViewport({ scale: 1 }))
@@ -423,12 +456,12 @@ export const makePDF = async file => {
                     registered.add(args.doc)
                     imageDocs.add(new WeakRef(args.doc))
                 }
-                await onZoom(args)
+                await withWorker(() => onZoom(args))
                 prepared.add(i)
             }
             cache.set(i, url)
             return url
-        },
+        }),
         createDocument: async () => {
             // Та же структура textLayer, что в iframe, но без растрового рендера.
             // Поэтому CFI результата поиска разрешается в видимой странице.
@@ -468,7 +501,7 @@ export const makePDF = async file => {
         transport.abort?.()
         for (const section of cache.values()) URL.revokeObjectURL(section.src)
         cache.clear()
-        return pdf.destroy()
+        if (!failure) return loading.destroy().catch(error => console.error('PDF: закрытие', error)).finally(release)
     }
     return book
 }

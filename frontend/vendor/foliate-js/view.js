@@ -108,7 +108,7 @@ export const makeBook = async file => {
         }
     }
     else if (await isPDF(file)) {
-        const { makePDF } = await import('./pdf.js')
+        const { makePDF } = await import('./pdf.js?v=20261213-2')
         book = await makePDF(file)
     }
     else {
@@ -256,7 +256,7 @@ export class View extends HTMLElement {
 
         this.isFixedLayout = this.book.rendition?.layout === 'pre-paginated'
         if (this.isFixedLayout) {
-            await import('./fixed-layout.js')
+            await import('./fixed-layout.js?v=20261213-1')
             this.renderer = document.createElement('foliate-fxl')
         } else {
             await import('./paginator.js?v=20261013a')

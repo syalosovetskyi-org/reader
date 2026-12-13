@@ -16,8 +16,8 @@ const self = {
   addEventListener: (name, fn) => { handlers[name] = fn },
 }
 const context = vm.createContext({ self, URL, Response, setTimeout, clearTimeout,
-  caches: { open: async name => { assert.equal(name, 'reader-shell-v16'); return cache },
-    keys: async () => ['reader-shell-v12', 'reader-shell-v16', 'reader-books-v1', 'reader-recent-books-v1', 'reader-pdf-chunks-v1'],
+  caches: { open: async name => { assert.equal(name, 'reader-shell-v18'); return cache },
+    keys: async () => ['reader-shell-v12', 'reader-shell-v18', 'reader-books-v1', 'reader-recent-books-v1', 'reader-pdf-chunks-v1'],
     delete: async name => removed.push(name) },
   fetch: async req => {
     if (offline) throw Error('нет сети')
@@ -37,12 +37,12 @@ async function request(path) {
   return await response
 }
 for (const module of ['pdf.mjs', 'pdf.worker.mjs', 'compat.mjs']) {
-  const path = `/vendor/foliate-js/vendor/pdfjs/${module}?v=20261016-1`
+  const path = `/vendor/foliate-js/vendor/pdfjs/${module}?v=20261213-1`
   const fresh = await request(path)
   assert.equal(fresh.url, 'https://reader.test' + path)
   offline = true
   assert.equal(await request(path), fresh)
-  assert.equal((await request(path.replace('20261016-1', 'old'))).status, 503)
+  assert.equal((await request(path.replace('20261213-1', 'old'))).status, 503)
   offline = false
 }
 console.log('ok: SW версии модулей и удаление старой оболочки')

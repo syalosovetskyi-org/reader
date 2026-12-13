@@ -51,10 +51,69 @@ export function imageBoxes(list, OPS, viewport) {
     }
     return boxes
 }
-export function mapPixel(rgb, {dark,bg,fg}) {
+const linear = Array.from({ length: 256 }, (_, i) => {
+    const v = i / 255
+    return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4
+})
+const luminance = ([r,g,b]) => .2126 * linear[r] + .7152 * linear[g] + .0722 * linear[b]
+
+export function mapPixel(rgb, {dark,bg,fg}, minimum = 4.5 * (luminance(bg) + .05) - .05) {
     if (!dark) return rgb.map((v,i)=>Math.round(v*bg[i]/255))
-    const hi=Math.max(...rgb), lo=Math.min(...rgb), keep=Math.min(1,hi ? (hi-lo)/hi*2 : 0), light=(hi+lo)/510
-    return rgb.map((v,i)=>Math.round(keep*v+(1-keep)*(fg[i]*(1-light)+bg[i]*light)))
+    const hi = Math.max(...rgb), lo = Math.min(...rgb)
+    // Инверсия L в HSL: сдвиг всех каналов сохраняет порядок и разности.
+    const inverted = rgb.map(v => v + 255 - hi - lo)
+    // Почти белая бумага, сетка и края букв должны плавно уходить в фон.
+    // После растрирования они неотличимы от очень светлой краски.
+    if (lo === 255) return bg
+    if (lo > 192) {
+        const coverage = (255 - lo) / 63
+        const ink = mapPixel(rgb.map(v => Math.round(255 - (255 - v) / coverage)), {dark,bg,fg}, minimum)
+        return bg.map((v,i) => Math.round(v + (ink[i] - v) * coverage))
+    }
+    // Сглаживание чёрного не должно давать белую кайму вокруг цвета темы.
+    if (hi === lo && hi < 64)
+        return fg.map(v => Math.round(v + (191 - v) * hi / 64))
+    if (luminance(inverted) >= minimum) return inverted
+    // Минимальная примесь белого с проверкой контраста после округления.
+    let low = 0, high = 255, result = [255,255,255]
+    while (high - low > 1) {
+        const mid = (low + high) >> 1
+        const lighter = inverted.map(v => Math.round(v + (255 - v) * mid / 255))
+        if (luminance(lighter) >= minimum) { high = mid; result = lighter }
+        else low = mid
+    }
+    return result
+}
+
+// Ограниченный кэш палитры страницы: без выделения массивов на каждый пиксель.
+export function applyTheme(data, colors, mask) {
+    const { dark, bg } = colors
+    const minimum = 4.5 * (luminance(bg) + .05) - .05
+    const palette = new Map()
+    for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i+1], b = data[i+2]
+        if (!dark) {
+            data[i] = r * bg[0] / 255
+            data[i+1] = g * bg[1] / 255
+            data[i+2] = b * bg[2] / 255
+        } else if (mask?.[i >>> 2]) {
+            // Под оригиналом — затемнённая копия без инверсии даже при blend=0.
+            data[i] = r * .4
+            data[i+1] = g * .4
+            data[i+2] = b * .4
+        } else {
+            const key = (r << 16) | (g << 8) | b
+            let mapped = palette.get(key)
+            if (!mapped) {
+                mapped = mapPixel([r,g,b], colors, minimum)
+                if (palette.size === 4096) palette.clear()
+                palette.set(key, mapped)
+            }
+            data[i] = mapped[0]
+            data[i+1] = mapped[1]
+            data[i+2] = mapped[2]
+        }
+    }
 }
 
 // Горизонтальное движение в CSS-пикселях; полный диапазон — 600 пикселей.
@@ -62,8 +121,4 @@ export function imageBlendDelta(value, delta, deltaMode = 0, pageSize = 800) {
     const pixels = delta * (deltaMode === 1 ? 16 : deltaMode === 2 ? pageSize : 1)
     return Math.max(0, Math.min(1, value + pixels / 600))
 }
-export const imageModeBlend = mode => mode === 'original' ? 1 : mode === 'dim' ? .65 : 0
-export function themeImagePixel(rgb, bg, fg) {
-    const light = (rgb[0] * .2126 + rgb[1] * .7152 + rgb[2] * .0722) / 255
-    return bg.map((v, i) => Math.round(v * light + fg[i] * (1 - light)))
-}
+export const imageModeBlend = mode => mode === 'dim' ? .65 : 1

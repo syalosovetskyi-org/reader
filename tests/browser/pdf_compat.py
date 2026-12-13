@@ -57,12 +57,12 @@ with sync_playwright() as p:
     page.route('http://reader.test/**', serve)
     # Удаление API внутри worker выполняется ДО импорта исправленной сборки.
     page.route('**/pdf.worker.mjs?*', lambda route: route.fulfill(
-        content_type='text/javascript', body=DISABLE + "\nawait import('./compat.mjs?v=20261016-1');\n" + re.sub(r"import './compat\.mjs[^']*'", '', (ROOT / 'frontend/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs').read_text())))
+        content_type='text/javascript', body=DISABLE + "\nawait import('./compat.mjs?v=20261213-1');\n" + re.sub(r"import './compat\.mjs[^']*'", '', (ROOT / 'frontend/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs').read_text())))
     page.route('http://reader.test/pdf-test', lambda route: route.fulfill(content_type='text/html', body='<!doctype html><html></html>'))
     page.goto('http://reader.test/pdf-test')
     result = page.evaluate('''async data => {
       await import('/frontend/vendor/foliate-js/pdf.js');
-      if (!pdfjsLib.GlobalWorkerOptions.workerSrc.endsWith('?v=20261016-1'))
+      if (!pdfjsLib.GlobalWorkerOptions.workerSrc.endsWith('?v=20261213-1'))
         throw new Error('URL воркера без версии');
       const task = pdfjsLib.getDocument({data: new Uint8Array(data)});
       const doc = await task.promise;

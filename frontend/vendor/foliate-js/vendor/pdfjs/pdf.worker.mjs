@@ -1,4 +1,9 @@
-import './compat.mjs?v=20261016-1'
+import './compat.mjs?v=20261213-1'
+// Необработанный отказ промиса не вызывает Worker.onerror в окне.
+if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope)
+  self.addEventListener('unhandledrejection', event => {
+    self.postMessage({ pdfWorkerError: event.reason?.message || String(event.reason) })
+  })
 /**
  * @licstart The following is the entire license notice for the
  * JavaScript code in this page

@@ -49,7 +49,7 @@ with sync_playwright() as p:
     page.route('http://reader.test/**', serve)
     # Воркер pdf.js — через compat.mjs, как в читалке (см. pdf_appearance.py).
     page.route('**/pdf.worker.mjs?*', lambda route: route.fulfill(
-        content_type='text/javascript', body="await import('./compat.mjs?v=20261016-1');\n" + re.sub(r"import './compat\.mjs[^']*'", '', (ROOT / 'frontend/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs').read_text())))
+        content_type='text/javascript', body="await import('./compat.mjs?v=20261213-1');\n" + re.sub(r"import './compat\.mjs[^']*'", '', (ROOT / 'frontend/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs').read_text())))
     page.route('http://reader.test/flow-test', lambda route: route.fulfill(content_type='text/html', body='<!doctype html><html><body></body></html>'))
     page.goto('http://reader.test/flow-test')
     result = page.evaluate('''async data => {

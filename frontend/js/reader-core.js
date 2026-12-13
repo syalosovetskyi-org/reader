@@ -1,3 +1,4 @@
+import { showPDFError } from './core/pdf-error.js'
 import { protectRemoteImages, restoreRemoteImages } from './core/remote-images.js'
 import { checkPDFResponse } from '../vendor/foliate-js/pdf-range.js'
 // Ядро читалки: открытие книги, релокейт/прогресс, стили книги, TOC.
@@ -216,6 +217,10 @@ export async function openReader(work, opts = {}) {
   try { await openReaderImpl(work, opts) }
   catch (e) {
     if (attempt !== openGeneration) return
+    if (currentFormat === 'pdf' || (!currentFormat && work.file_format === 'pdf' && opts.fmt !== 'epub')) {
+      showPDFError($('#view-host'), e, 'открытие книги')
+      return
+    }
     logErr('open reader', e)
     toast(resumePosition() ? 'Показываю сохранённые страницы. Книга пока не загрузилась.' : 'Не удалось открыть книгу: ' + e.message, 'err', 6000)
   }
@@ -477,11 +482,15 @@ async function openReaderImpl(work, opts = {}) {
   setMenuFormat(fmt)
   document.dispatchEvent(new Event('reader-format-change'))
   const name = `book.${fmt}`
-  const file = !rangeSource ? new File([blob], name, { type: blob.type })
-    : fmt === 'pdf' ? await (await import('../vendor/foliate-js/pdf.js')).makePDF(rangeSource)
-    : await makeEpubRange(rangeSource)
-  if (!current()) { if (rangeSource) await file.destroy(); return }
-  if (rangeSource) file.onPDFError = error => toast(error.message, 'err', 10000)
+  const source = rangeSource || new File([blob], name, { type: blob.type })
+  const file = fmt === 'pdf'
+    ? await (await import('../vendor/foliate-js/pdf.js?v=20261213-2')).makePDF(source)
+    : rangeSource ? await makeEpubRange(rangeSource) : source
+  if (!current()) { await file.destroy?.(); return }
+  if (fmt === 'pdf') file.onPDFError = (error, context) => {
+    if (current()) showPDFError($('#view-host'), error, context)
+  }
+  else if (rangeSource) file.onPDFError = error => toast(error.message, 'err', 10000)
 
   openedFile = file
   await readerView.open(file)

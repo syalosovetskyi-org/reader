@@ -27,7 +27,7 @@ delete AbortSignal.any;
 
 
 def pdf():
-    stream = b'0 0 0 rg 10 10 80 2 re f BT /F1 12 Tf 10 70 Td (Hello) Tj ET q 20 0 0 20 60 40 cm /Im1 Do Q'
+    stream = b'0 0 0 rg 10 10 80 2 re f .102 .118 .275 rg BT /F1 12 Tf 10 70 Td (Hello) Tj ET q 20 0 0 20 60 40 cm /Im1 Do Q'
     objects = [b'<< /Type /Catalog /Pages 2 0 R >>',
                b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
                b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>',
@@ -58,11 +58,11 @@ with sync_playwright() as p:
     page.route('http://reader.test/**', serve)
     # Удаление API внутри worker выполняется ДО импорта исправленной сборки.
     page.route('**/pdf.worker.mjs?*', lambda route: route.fulfill(
-        content_type='text/javascript', body=DISABLE + "\nawait import('./compat.mjs?v=20261016-1');\n" + re.sub(r"import './compat\.mjs[^']*'", '', (ROOT / 'frontend/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs').read_text())))
+        content_type='text/javascript', body=DISABLE + "\nawait import('./compat.mjs?v=20261213-1');\n" + re.sub(r"import './compat\.mjs[^']*'", '', (ROOT / 'frontend/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs').read_text())))
     page.route('http://reader.test/pdf-test', lambda route: route.fulfill(content_type='text/html', body='<!doctype html><html></html>'))
     page.goto('http://reader.test/pdf-test')
     result = page.evaluate('''async data => {
-      localStorage.removeItem('reader.pdf-images.appearance-test');
+      localStorage.removeItem('reader.pdf-images.v2.appearance-test');
       const {makePDF} = await import('/frontend/vendor/foliate-js/pdf.js');
       await import('/frontend/vendor/foliate-js/fixed-layout.js');
       const book = await makePDF(new File([new Uint8Array(data)], 'test.pdf'));
@@ -96,7 +96,11 @@ with sync_playwright() as p:
       };
       const result = {original, cropped, background: pixel(50,20), image: pixel(70,50),
         whiteImage: pixel(63,50), blackImage: pixel(77,50), ink: pixel(30,89),
-        textInk: (() => {const d=pixels().getImageData(20,36,80,24).data; return Math.max(...Array.from(d).filter((_,i)=>i%4===0))})(),
+        blueText: (() => {
+          const d = pixels().getImageData(20,36,80,24).data;
+          for (let i=0; i<d.length; i+=4)
+            if (d[i+2]-d[i] >= 44) return Array.from(d.slice(i,i+3));
+        })(),
         filter: doc.querySelector('#canvas').style.filter,
         offset: doc.querySelector('#layers').style.left,
         imageElement: !!doc.querySelector('#canvas > img'), text: !!doc.querySelector('.textLayer')};
@@ -108,7 +112,7 @@ with sync_playwright() as p:
         doc.dispatchEvent(event);
         return event.defaultPrevented;
       };
-      result.gesture = wheel(70,50,300);
+      result.gesture = wheel(70,50,-300);
       result.blend = Number(doc.querySelector('#image-original').style.opacity);
       result.blendedImage = pixel(70,50);
       result.sameImage = firstImage === doc.querySelector('#canvas > img');
@@ -116,7 +120,7 @@ with sync_playwright() as p:
       result.verticalGesture = wheel(70,50,0,100);
       result.shiftGesture = wheel(70,50,0,-120,true);
       result.shiftBlend = Number(doc.querySelector('#image-original').style.opacity);
-      result.savedBlend = Number(localStorage.getItem('reader.pdf-images.appearance-test'));
+      result.savedBlend = Number(localStorage.getItem('reader.pdf-images.v2.appearance-test'));
       const nextFrame = document.createElement('iframe'); document.body.append(nextFrame);
       await new Promise(resolve => {nextFrame.onload=resolve; nextFrame.src=section.src});
       await section.onZoom({doc:nextFrame.contentDocument,scale:2});
@@ -159,11 +163,11 @@ with sync_playwright() as p:
     assert result['filter'] == '' and result['offset'].startswith('-'), result
     assert result['imageElement'] and result['text'], result
     assert result['background'] == [21, 23, 26], result
-    light = (240*.2126 + 60*.7152 + 20*.0722)/255
-    themed = [round(bg*light + 221*(1-light)) for bg in [21,23,26]]
-    assert result['image'] == themed, result
-    assert result['whiteImage'] == result['background'], result
-    assert result['blackImage'] == [221,221,221], result
+    themed = [96,24,8]
+    assert result['image'] == [240,60,20], result
+    assert result['whiteImage'] == [255,255,255], result
+    assert result['blackImage'] == [0,0,0], result
+    assert all(abs(a-b) <= 2 for a,b in zip(result['blueText'], [185,189,229])), result
     assert result['gesture'] and result['sameImage'] and result['shiftGesture'], result
     assert not result['textGesture'] and not result['verticalGesture'], result
     assert result['blend'] == .5 and result['shiftBlend'] == .3, result
@@ -172,8 +176,8 @@ with sync_playwright() as p:
     assert result['peerBlend'] == .4, result
     assert result['blendedImage'] == [round((v+raw)/2) for v,raw in zip(themed,[240,60,20])], result
     assert result['originalImage'] == [240,60,20], result
-    assert result['terminalImage'][0] == 0 and 0 < result['terminalImage'][1] < 204, result
-    assert min(result['ink']) > 200 and result['textInk'] > 200, result
+    assert result['terminalImage'] == [240,60,20], result
+    assert min(result['ink']) > 200, result
     assert result['dimImage'] == [round(v*.35 + raw*.65) for v,raw in zip(themed,[240,60,20])], result
     assert result['sepia'] == [245, 236, 217], result
     assert result['sepiaImage'] == [231, 56, 17], result
@@ -181,4 +185,23 @@ with sync_playwright() as p:
     assert result['dayImage'] == [240, 60, 20], result
     assert result['dayInk'] == [0, 0, 0], result
     print('PDF crop/theme:', result)
+    # Реальный отказ промиса в отдельном worker до получения первой страницы.
+    page.route('**/pdf.worker.mjs?*', lambda route: route.fulfill(
+        content_type='text/javascript',
+        body=(ROOT / 'frontend/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs').read_text()
+        + "\nPromise.reject(new Error('worker rejection test'))"))
+    page.evaluate('''async data => {
+      const {makePDF} = await import('/frontend/vendor/foliate-js/pdf.js');
+      const {showPDFError} = await import('/frontend/js/core/pdf-error.js');
+      const report = (error, context) => showPDFError(document.body, error, context);
+      try {
+        const book = await makePDF(new File([new Uint8Array(data)], 'worker.pdf'));
+        book.onPDFError = report;
+      } catch (error) { report(error, 'открытие книги'); }
+      return true;
+    }''', list(pdf()))
+    alert = page.get_by_role('alert')
+    alert.wait_for(timeout=5000)
+    assert 'worker rejection test' in alert.inner_text()
+    assert 'Попробуйте обновить браузер' in alert.inner_text()
     browser.close()

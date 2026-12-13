@@ -2,9 +2,9 @@ import pytest
 
 
 @pytest.mark.parametrize('asset', [
-    '/vendor/foliate-js/vendor/pdfjs/pdf.mjs?v=20261016-1',
-    '/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs?v=20261016-1',
-    '/vendor/foliate-js/vendor/pdfjs/compat.mjs?v=20261016-1',
+    '/vendor/foliate-js/vendor/pdfjs/pdf.mjs?v=20261213-1',
+    '/vendor/foliate-js/vendor/pdfjs/pdf.worker.mjs?v=20261213-1',
+    '/vendor/foliate-js/vendor/pdfjs/compat.mjs?v=20261213-1',
     '/manifest.webmanifest', '/favicon.svg',
 ])
 def test_shell_revalidates(client, asset):
