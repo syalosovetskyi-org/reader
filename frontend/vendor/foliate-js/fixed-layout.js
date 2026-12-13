@@ -570,33 +570,33 @@ export class FixedLayout extends HTMLElement {
     #syncPages() {
         if (this.#loading) return this.#loading
         const generation = this.#generation
-        this.#loading = this.#updatePages().finally(() => {
+        // Один промис на страницу. goTo ждёт только свою, а соседние
+        // загружаются последовательно в фоне и не задерживают reader-opened.
+        this.#loading = this.#loadNextPage().then(loaded => {
             this.#loading = null
-            if (generation !== this.#generation && this.#strip) this.#syncPages()
+            if (this.#strip && (loaded || generation !== this.#generation)) this.#syncPages()
         })
         return this.#loading
     }
-    async #updatePages() {
+    async #loadNextPage() {
         const generation = this.#generation
         try {
-            // Последовательно: быстрый скролл не копит тяжёлые рендеры.
-            while (generation === this.#generation && this.#strip) {
-                const wanted = visiblePages(this.#heights, this.scrollTop, this.#viewHeight || this.clientHeight)
-                for (const [index, frame] of this.#frames) if (!wanted.includes(index)) {
-                    this.#release(frame); this.#frames.delete(index)
-                }
-                const index = wanted.sort((a, b) => Math.abs(a - this.#position.index) - Math.abs(b - this.#position.index)).find(i => !this.#frames.has(i))
-                if (index == null) break
-                const src = await this.book.sections[index].load()
-                if (generation !== this.#generation) break
-                const frame = await this.#createFrame({ index, src }, this.#slots[index])
-                if (generation !== this.#generation) { this.#release(frame); break }
-                this.#frames.set(index, frame)
-                this.#layoutStrip()
-                // Превью уже видно. Вектор продолжает рисоваться, а лента
-                // может показать соседние страницы и принять новый переход.
-                if (!await frame.iframe.contentDocument?.pdfPreviewReady) await frame.pending
+            if (!this.#strip) return
+            const wanted = visiblePages(this.#heights, this.scrollTop, this.#viewHeight || this.clientHeight)
+            for (const [index, frame] of this.#frames) if (!wanted.includes(index)) {
+                this.#release(frame); this.#frames.delete(index)
             }
+            const index = wanted.sort((a, b) => Math.abs(a - this.#position.index) - Math.abs(b - this.#position.index)).find(i => !this.#frames.has(i))
+            if (index == null) return
+            const src = await this.book.sections[index].load()
+            if (generation !== this.#generation) return
+            const frame = await this.#createFrame({ index, src }, this.#slots[index])
+            if (generation !== this.#generation) { this.#release(frame); return }
+            this.#frames.set(index, frame)
+            this.#layoutStrip()
+            if (!await frame.iframe.contentDocument?.pdfPreviewReady) await frame.pending
+            frame.ready = true
+            return true
         } catch (error) { console.error('PDF scroll:', error) }
     }
     async goToFraction(fraction) {
@@ -618,7 +618,12 @@ export class FixedLayout extends HTMLElement {
             const anchor = resolved.anchor
             this.#position = { index: resolved.index, offset: typeof anchor === 'number' ? anchor : 0 }
             this.#place()
-            await this.#syncPages()
+            const generation = this.#generation
+            this.#syncPages()
+            while (this.#loading && !this.#frames.get(resolved.index)?.ready) {
+                await this.#loading
+                if (generation !== this.#generation) return
+            }
             const frame = this.#frames.get(resolved.index)
             if (typeof anchor === 'function' && frame) {
                 const value = anchor(frame.iframe.contentDocument)

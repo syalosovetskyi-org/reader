@@ -1,6 +1,7 @@
 """Playwright. Аргумент PDF включает замеры с JPEG, без JPEG и через Range."""
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
 import signal
@@ -20,15 +21,54 @@ FIRST = '''view.renderer.getContents().some(x => x.index === 0 && !x.doc?.queryS
     && x.doc?.querySelector("#canvas > img, #canvas > canvas"))'''
 
 
-def measure(browser, mode, data, dest, result, synthetic):
+def check_cold_open(page, mode, release):
+    page.add_init_script("""if (window === top) {
+        localStorage.setItem('reader.prefs', JSON.stringify({v:3, flow:'scrolled', pdfCrop:false}))
+        window.events = []
+        for (const type of ['reader-opening', 'reader-opened'])
+            document.addEventListener(type, e => events.push([type, e.detail.view?.isFixedLayout]))
+    }""")
+    page.goto("http://localhost/?fmt=pdf#read/1")
+    page.evaluate("async () => { window.state = await import('/js/core/state.js') }")
+    page.wait_for_function("state.view?.renderer?.getContents().some(c => c.index === 0)")
+    page.evaluate("window.view = state.view")
+    if mode == "preview":
+        page.wait_for_function("""view.renderer.getContents().some(c => c.index === 0 &&
+            c.doc?.querySelector('#pdf-preview')?.naturalWidth)""")
+    else:
+        page.wait_for_function(FIRST)
+    # Вторая страница ещё недоступна, а с JPEG ждёт ответа и первая.
+    page.wait_for_function("events.some(([type]) => type === 'reader-opened')", timeout=5000)
+    assert page.evaluate("view.renderer.scrolled")
+    assert page.locator("#pdf-zoom").is_visible()
+    assert page.locator("#pdf-zoom-val").text_content() == "По ширине"
+    release()
+    page.wait_for_function(FIRST)
+    page.wait_for_function("""view.renderer.getContents().some(c => c.index === 1 &&
+        c.doc?.querySelector('#canvas > img, #canvas > canvas'))""")
+    assert page.evaluate("events") == [["reader-opening", None], ["reader-opened", True]]
+    assert page.locator("#pdf-zoom").is_visible()
+    print("cold open", mode, "По ширине", flush=True)
+
+
+def measure(browser, mode, data, dest, result, synthetic, cold=False):
     signal.alarm(180)
-    page = browser.new_page(viewport={"width": 1200, "height": 900})
+    page = browser.new_page(viewport={"width": 1200, "height": 900}, service_workers="block")
     page.set_default_timeout(60000)
     errors, transfers = [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("console", lambda m: print(m.type, m.text[:240]) if m.type in ("error", "warning")
             and not m.text.startswith("An iframe which has both") else None)
     rev = result["sha1"]
+    held = []
+    blocked = cold
+    work = dict(id=1, title="PDF", author="Тест", file_format="pdf", chapters_count=1)
+
+    def release():
+        nonlocal blocked
+        blocked = False
+        for route in held:
+            serve(route)
 
     def serve(route):
         request = route.request
@@ -68,6 +108,9 @@ def measure(browser, mode, data, dest, result, synthetic):
                 route.fulfill(content_type="image/jpeg", headers={"X-Book-SHA1": rev}, body=body)
                 return
             n = int(path.split("/")[-1])
+            if blocked and (mode == "preview" or n != 1):
+                held.append(route)
+                return
             if mode == "missing-page":
                 transfers.append(("missing", 0))
                 route.fulfill(status=404, body=b"")
@@ -75,6 +118,16 @@ def measure(browser, mode, data, dest, result, synthetic):
             body = (dest / f"{n}.pdf").read_bytes()
             transfers.append((n, len(body)))
             route.fulfill(content_type="application/pdf", headers={"X-Book-SHA1": rev}, body=body)
+        elif cold and path.startswith("/api/"):
+            payload = {"/api/library/1": work, "/api/library": [work],
+                       "/api/progress/1": {"ratio": 0, "locator": "", "text_anchor": ""},
+                       "/api/reader/1/toc": {"items": []}, "/api/ingest/jobs": {"active": 0, "jobs": []}}
+            empty = [] if path.endswith(("/history", "/finished", "/monitored", "/books", "/tags",
+                                         "/bookmarks/1", "/highlights/1")) else {}
+            route.fulfill(json=payload.get(path, empty))
+        elif cold:
+            file = ROOT / "frontend" / (path.lstrip("/") or "index.html")
+            route.fulfill(path=str(file), content_type=mimetypes.guess_type(file)[0])
         else:
             file = ROOT / path.lstrip("/")
             if file.is_file():
@@ -83,6 +136,12 @@ def measure(browser, mode, data, dest, result, synthetic):
                 route.fulfill(content_type="text/html", body="<!doctype html><style>html,body{margin:0;height:100%}foliate-view{display:block;height:100%}</style>")
 
     page.route("http://localhost/**", serve)
+    if cold:
+        check_cold_open(page, mode, release)
+        assert not any(key == "range" for key, _ in transfers)
+        assert not errors, errors
+        page.close()
+        return
     page.goto("http://localhost/x")
     page.evaluate("""async () => {
         window.state = await import('/frontend/js/core/state.js')
@@ -241,6 +300,9 @@ if __name__ == "__main__":
             browser = p.chromium.launch(headless=True, executable_path=os.environ.get("CHROME_BIN"),
                                         args=["--no-sandbox"], ignore_default_args=["--hide-scrollbars"])
             modes = ("preview", "ready", "pending", "error", "missing-page") if synthetic else ("preview", "ready", "pending")
+            if synthetic:
+                measure(browser, "preview", data, dest, result, synthetic, cold=True)
+                measure(browser, "ready", data, dest, result, synthetic, cold=True)
             for mode in modes:
                 measure(browser, mode, data, dest, result, synthetic)
             browser.close()

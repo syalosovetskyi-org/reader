@@ -256,7 +256,7 @@ export class View extends HTMLElement {
 
         this.isFixedLayout = this.book.rendition?.layout === 'pre-paginated'
         if (this.isFixedLayout) {
-            await import('./fixed-layout.js?v=20261213-3')
+            await import('./fixed-layout.js?v=20261213-5')
             this.renderer = document.createElement('foliate-fxl')
         } else {
             await import('./paginator.js?v=20261013a')
