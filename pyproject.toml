@@ -27,7 +27,9 @@ dependencies = [
     # Планировщик (мониторинг + ReadEra sync по расписанию)
     "APScheduler>=3.10",
     # Crypto для шифрования кредов аккаунтов
-    "cryptography>=43",
+    # Нижняя граница 50: GHSA-g6cj-pr64-35w5 (Bleichenbacher-оракул в
+    # PKCS#7 EnvelopedData) исправлен в cryptography 50.0.0.
+    "cryptography>=50",
     # HTTP-клиент (FicHub, мониторинг, скачивание)
     "httpx[socks]>=0.27",
     # Парсинг страниц (author.today адаптер, мониторинг)
@@ -45,7 +47,9 @@ dependencies = [
     # Извлечение статьи для reader-view (article.py)
     "readability-lxml>=0.8",
     # Async file I/O в роутерах (уже тянется FastAPI, фиксируем явно)
-    "anyio>=4.0",
+    # Нижняя граница 4.14.2: GHSA-82r6-8w77-94w6 (TLSStream IDNA-2003 →
+    # спуфинг TLS-сертификата, critical) и соседние исправлены в 4.14.2.
+    "anyio>=4.14.2",
     "psycopg[binary]>=3.3.4",
     "defusedxml>=0.7.1",
     # Картинки: превью обложек (routers/reader.py) и обложки книг документации
